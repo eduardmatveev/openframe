@@ -105,6 +105,13 @@ class UiTests final : public QObject {
                 return a;
         return nullptr;
     }
+    void selectTimelineFps(QComboBox *combo, const QString &text) {
+        const auto index = combo->findText(text);
+        QVERIFY(index >= 0);
+        combo->showPopup();
+        combo->view()->setCurrentIndex(combo->model()->index(index, 0));
+        QTest::keyClick(combo->view(), Qt::Key_Return);
+    }
     void pointer(QEvent::Type type, QPointF point, Qt::KeyboardModifiers modifiers = Qt::NoModifier,
                  Qt::MouseEventSource source = Qt::MouseEventNotSynthesized) {
         auto viewer = m_window->viewer();
@@ -140,6 +147,8 @@ class UiTests final : public QObject {
         m_window = std::make_unique<MainWindow>(m_session.get());
         m_window->setSmokeMode(true);
         m_window->show();
+        m_session->setDefaultTimelineFps({24, 1});
+        m_session->newProject();
         QImage image(160, 90, QImage::Format_RGB32);
         image.fill(QColor("#3e5363"));
         QString path = QDir(m_temp.path()).filePath("synthetic.png");
@@ -1899,6 +1908,40 @@ class UiTests final : public QObject {
             QVERIFY(std::abs(m_session->currentFrame() - 117 - expected) <= 2.0);
         }
     }
+    void timelineFpsPersistsBetweenSessions() {
+        const auto path = m_temp.filePath("saved-24-fps.oframe");
+        QVERIFY(m_session->saveProject(path));
+        auto restart = [this] {
+            m_window.reset();
+            m_session = std::make_unique<ReviewSession>();
+            m_window = std::make_unique<MainWindow>(m_session.get());
+            m_window->setSmokeMode(true);
+            m_window->show();
+            return m_window->findChild<QComboBox *>("timelineFps");
+        };
+        auto combo = restart();
+        QVERIFY(combo);
+        QCOMPARE(combo->currentText(), QString("60 fps"));
+        selectTimelineFps(combo, "59.94 fps");
+
+        combo = restart();
+        QVERIFY(combo);
+        const Rational ntsc{60000, 1001};
+        QCOMPARE(m_session->project().fps, ntsc);
+        QCOMPARE(m_session->project().timelines.first().fps, ntsc);
+        QCOMPARE(combo->currentText(), QString("59.94 fps"));
+        QVERIFY(m_session->openProject(path));
+        QCOMPARE(combo->currentText(), QString("24 fps"));
+        m_session->newProject();
+        QCOMPARE(m_session->project().fps, ntsc);
+        QCOMPARE(combo->currentText(), QString("59.94 fps"));
+
+        QVERIFY(m_session->openProject(path));
+        selectTimelineFps(combo, "24 fps");
+        combo = restart();
+        QVERIFY(combo);
+        QCOMPARE(combo->currentText(), QString("24 fps"));
+    }
     void timelineFpsComboChangesProjectAndExport_data() {
         QTest::addColumn<bool>("viewingSource");
         QTest::newRow("source-in-viewer") << true;
@@ -1920,14 +1963,7 @@ class UiTests final : public QObject {
         const auto other = viewingSource ? second : active;
         m_session->assignViewer(0, viewingSource ? source : timeline);
         const Rational ntsc{30000, 1001};
-        auto selectRate = [combo](const QString &text) {
-            const auto index = combo->findText(text);
-            QVERIFY(index >= 0);
-            combo->showPopup();
-            combo->view()->setCurrentIndex(combo->model()->index(index, 0));
-            QTest::keyClick(combo->view(), Qt::Key_Return);
-        };
-        selectRate("29.97 fps");
+        selectTimelineFps(combo, "29.97 fps");
         QCOMPARE(m_session->project().fps, ntsc);
         QCOMPARE(m_session->project().timeline(timeline)->fps, ntsc);
         QCOMPARE(m_session->project().durationFrames(timeline), 30);
@@ -1941,7 +1977,7 @@ class UiTests final : public QObject {
         const auto path = m_temp.filePath(base + ".oframe");
         QVERIFY(m_session->saveProject(path));
         m_session->newProject();
-        QCOMPARE(combo->currentText(), QString("24 fps"));
+        QCOMPARE(combo->currentText(), QString("29.97 fps"));
         QVERIFY(m_session->openProject(path));
         QCOMPARE(combo->currentText(), QString("29.97 fps"));
         QCOMPARE(m_session->project().timeline(timeline)->fps, ntsc);
@@ -1978,7 +2014,7 @@ class UiTests final : public QObject {
         QCOMPARE(media.frameCount(), 30);
 
         m_session->setRange(20, 23);
-        selectRate("12 fps");
+        selectTimelineFps(combo, "12 fps");
         QCOMPARE(m_session->durationFrames(), 12);
         QCOMPARE(m_session->project().rangeIn, 11);
         QCOMPARE(m_session->project().rangeOut, 11);

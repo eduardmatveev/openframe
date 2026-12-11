@@ -106,6 +106,7 @@ class ReviewSession final : public QObject {
     bool reverseAudioEnabled() const;
     void setProjectUndoEnabled(bool enabled);
     bool projectUndoEnabled() const;
+    void setDefaultTimelineFps(Rational fps);
     void setProjectDefaults(Rational sequenceFps, qint64 displayOffset, bool addTimeline,
                             bool activateTimeline, const QString &sourceRootDirectory);
     void setProjectLoadOptions(bool restorePanZoom, bool restoreHold);

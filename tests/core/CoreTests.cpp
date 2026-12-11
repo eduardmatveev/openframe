@@ -106,8 +106,12 @@ class CoreTests : public QObject {
     QString fixture(const QString &name) {
         return QStringLiteral(OPENFRAME_FIXTURES_DIR) + "/" + name;
     }
+    void use24FpsTimeline(ReviewSession &session) {
+        session.setDefaultTimelineFps({24, 1});
+        session.newProject();
+    }
     Project withSource(const MediaSource &s) {
-        auto p = emptyProject();
+        auto p = emptyProject({24, 1});
         p.sources.append(s);
         Clip c;
         c.id = newId();
@@ -170,7 +174,7 @@ class CoreTests : public QObject {
             paths.append(path);
         }
         ReviewSession session;
-        session.importImageSequence(paths, {24, 1});
+        session.importImageSequence(paths, session.project().fps);
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 10000);
         session.mutateProject("Test view", [](Project &p) {
             p.viewer.showOverlay = false;
@@ -617,6 +621,7 @@ class CoreTests : public QObject {
     }
     void actualTimeStretchFullSpan() {
         ReviewSession session;
+        use24FpsTimeline(session);
         qInfo().noquote()
             << "Initial device"
             << QJsonDocument(session.audioDiagnostics()).toJson(QJsonDocument::Compact);
@@ -700,6 +705,7 @@ class CoreTests : public QObject {
         session.importMedia({fixture("two-audio-tracks.mkv")});
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 30000);
         const auto source = session.project().sources.first();
+        const auto fps = session.project().fps.value();
         session.mutateProject("Long synthetic timeline", [](Project &p) {
             auto clip = p.timelines[0].clips[0];
             for (int i = 0; i < 10; ++i) {
@@ -730,9 +736,9 @@ class CoreTests : public QObject {
             QVERIFY(state["stretchBufferedFrames"].toInteger() <
                     AudioTimeStretcher::MaximumBufferedFrames);
             const auto expected =
-                anchor + static_cast<qint64>(state["playedUs"].toInteger() * rate * 24 / 1000000);
+                anchor + static_cast<qint64>(state["playedUs"].toInteger() * rate * fps / 1000000);
             const auto tolerance =
-                std::max(1, static_cast<int>(std::ceil(24 * std::abs(rate) * .02)));
+                std::max(1, static_cast<int>(std::ceil(fps * std::abs(rate) * .02)));
             QVERIFY(std::abs(state["currentFrame"].toInteger() - expected) <= tolerance);
             auto epoch = state["audioEpoch"].toInteger();
             session.seek(120, false);
@@ -1056,8 +1062,8 @@ class CoreTests : public QObject {
         session.importImageSequence(paths, {20, 1});
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 10000);
         session.assignViewer(0, session.project().sources.first().id);
-        // Four 20 fps source frames span five ticks on the 24 fps timeline.
-        QCOMPARE(session.durationFrames(), qint64(5));
+        // Four 20 fps source frames span twelve ticks on the 60 fps timeline.
+        QCOMPARE(session.durationFrames(), qint64(12));
         session.mutateProject("Viewer", [](Project &p) {
             p.viewer.outputSize = {64, 64};
             p.viewer.showOverlay = false;
@@ -1065,7 +1071,7 @@ class CoreTests : public QObject {
         session.setLoopDelay(250, true);
         session.play();
         QTRY_VERIFY_WITH_TIMEOUT(session.loopDelayActive(), 1000);
-        QCOMPARE(session.currentFrame(), qint64(4));
+        QCOMPARE(session.currentFrame(), session.durationFrames() - 1);
         QTRY_COMPARE(session.displayImage().pixelColor(32, 32),
                      session.project().viewer.background);
         session.pause();
@@ -1124,7 +1130,7 @@ class CoreTests : public QObject {
         QCOMPARE(rate.usToFrame(1001000000), qint64(24000));
     }
     void vfrTimeline() {
-        Project p = emptyProject();
+        Project p = emptyProject({24, 1});
         MediaSource s;
         s.id = newId();
         s.info.hasVideo = true;
@@ -1454,7 +1460,7 @@ class CoreTests : public QObject {
         });
         session.setRange(11, -1);
         QCOMPARE(session.project().rangeIn, qint64(11));
-        QCOMPARE(session.project().rangeOut, qint64(23));
+        QCOMPARE(session.project().rangeOut, session.durationFrames() - 1);
         session.setRange(4, 9);
         session.setLoopOnStepScrub(true);
         session.setLoopStepScrubToRange(true);
@@ -1499,6 +1505,7 @@ class CoreTests : public QObject {
         if (!QFileInfo::exists(path))
             QSKIP("Synthetic sync fixture absent");
         ReviewSession session;
+        use24FpsTimeline(session);
         if (!session.audioDiagnostics()["deviceAvailable"].toBool())
             QSKIP("No hardware audio output: QAudioSink playback has NOT been verified");
         session.importMedia({path});
@@ -1607,6 +1614,7 @@ class CoreTests : public QObject {
         if (!QFileInfo::exists(path))
             QSKIP("Synthetic VFR with PCM fixture absent");
         ReviewSession session;
+        use24FpsTimeline(session);
         if (!session.audioDiagnostics()["deviceAvailable"].toBool())
             QSKIP("No hardware output: standalone VFR audio clock is NOT verified");
         session.importMedia({path});
@@ -2181,6 +2189,7 @@ class CoreTests : public QObject {
         if (!QFileInfo::exists(path))
             QSKIP("Synthetic bookmark fixture absent");
         ReviewSession session;
+        use24FpsTimeline(session);
         session.setAudioEnabled(false);
         session.importMedia({path});
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 10000);

@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("OpenFrame");
     QCoreApplication::setApplicationName("OpenFrame");
-    QCoreApplication::setApplicationVersion("0.4.14");
+    QCoreApplication::setApplicationVersion("0.4.15");
     app.setWindowIcon(QIcon(QStringLiteral(":/openframe/player.svg")));
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QCommandLineParser parser;
@@ -136,6 +136,8 @@ int main(int argc, char **argv) {
             &pathError);
         if (output.isEmpty())
             return 2;
+        session.setDefaultTimelineFps({24, 1});
+        session.newProject();
         auto report = std::make_shared<QJsonObject>();
         auto completed = std::make_shared<bool>(false);
         auto seeded = std::make_shared<bool>(false);

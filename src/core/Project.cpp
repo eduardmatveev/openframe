@@ -410,9 +410,11 @@ qint64 FrameClock::mapTo(qint64 frame, FrameClock target) const {
 QString newId() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
-Project emptyProject() {
+Project emptyProject(Rational fps) {
     Project p;
+    p.fps = fps;
     Timeline t;
+    t.fps = fps;
     t.id = newId();
     t.name = "Timeline 1";
     p.timelines.append(t);

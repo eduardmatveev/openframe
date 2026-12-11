@@ -207,7 +207,7 @@ int main(int argc, char **argv) {
                                {"kind", "video"},
                                {"timelineId", tid},
                                {"first", 0},
-                               {"last", 11},
+                               {"last", session.project().durationFrames(tid) - 1},
                                {"width", 64},
                                {"height", 48},
                                {"viewerComposition", false},
@@ -236,7 +236,7 @@ int main(int argc, char **argv) {
             return probeMedia(path).info;
         };
         const auto defaultFps = exportVideo("owner-fps.mp4", {});
-        check(defaultFps.fps == Rational{24, 1} && defaultFps.frameCount() == 12,
+        check(defaultFps.fps == Rational{60, 1} && defaultFps.frameCount() == 30,
               "Omitted frame rate did not preserve owner FPS");
         const auto halfFps = exportVideo("half-fps.mp4", {{"fpsNum", 12}, {"fpsDen", 1}});
         check(halfFps.fps == Rational{12, 1} && halfFps.frameCount() == 6 &&
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
             exportVideo("rational-fps.mp4", {{"fpsNum", 30000}, {"fpsDen", 1001}});
         check(rationalFps.fps == Rational{30000, 1001} && rationalFps.frameCount() == 15,
               "Rational output frame rate lost its denominator");
-        check(session.project().timeline(tid)->fps == Rational{24, 1},
+        check(session.project().timeline(tid)->fps == Rational{60, 1},
               "Export changed the owner's frame rate");
         QTcpSocket features;
         connectLocal(features, server.listeningPort());

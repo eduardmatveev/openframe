@@ -34,7 +34,7 @@ class ScrubbingTests : public QObject {
         }
         ReviewSession session;
         session.setAudioEnabled(false);
-        session.importImageSequence(paths, {24, 1});
+        session.importImageSequence(paths, session.project().fps);
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 5000);
         session.mutateProject("Test canvas", [](Project &p) {
             p.viewer.outputSize = {32, 32};
@@ -129,7 +129,7 @@ class ScrubbingTests : public QObject {
             QStringList frames;
             for (int f = 0; f < 96; ++f)
                 frames.append(paths[(pane + f) % 4]);
-            auto source = probeImageSequence(frames, {24, 1});
+            auto source = probeImageSequence(frames, project.fps);
             project.sources.append(source);
             project.viewer.assignments.append(source.id);
         }

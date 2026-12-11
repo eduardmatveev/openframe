@@ -105,6 +105,7 @@ class MainWindow final : public QMainWindow {
     void revealExportedFile(const QString &path);
     void preferencesDialog();
     void projectSettingsDialog();
+    void rememberTimelineFps(Rational fps);
     void mayaDialog();
     void documentationDialog();
     void resetLayout();

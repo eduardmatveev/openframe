@@ -26,7 +26,7 @@ class ColorTests : public QObject {
         return QStringLiteral(OPENFRAME_FIXTURES_DIR) + "/" + name;
     }
     Project project(const MediaSource &source) {
-        auto p = emptyProject();
+        auto p = emptyProject({24, 1});
         p.sources.append(source);
         p.viewer.assignments = {source.id};
         p.viewer.showOverlay = false;

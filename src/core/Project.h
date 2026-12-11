@@ -24,6 +24,8 @@ struct Rational {
     bool operator==(const Rational &) const = default;
 };
 
+inline constexpr Rational DefaultTimelineFps{60, 1};
+
 enum class SourceKind { Video, Audio, Image, Sequence };
 enum class LoopMode { Once, Loop, PingPong };
 // Stored numerically in project files. Keep existing mode values stable.
@@ -143,7 +145,7 @@ struct Clip {
 struct Timeline {
     QString id;
     QString name;
-    Rational fps{24, 1};
+    Rational fps = DefaultTimelineFps;
     QVector<Clip> clips;
     QString folderId;
     qint64 timecodeOffset = 0;
@@ -262,7 +264,7 @@ struct ViewerSettings {
 };
 struct Project {
     QString name = QStringLiteral("Untitled");
-    Rational fps{24, 1};
+    Rational fps = DefaultTimelineFps;
     QVector<MediaFolder> folders;
     QVector<MediaSource> sources;
     QVector<Timeline> timelines;
@@ -300,7 +302,7 @@ struct EvaluatedFrame {
 };
 
 QString newId();
-Project emptyProject();
+Project emptyProject(Rational fps = DefaultTimelineFps);
 QPointF canvasToViewer(const ViewerSettings &, QPointF normalizedCanvasPosition);
 QPointF viewerToCanvas(const ViewerSettings &, QPointF normalizedViewerPosition);
 bool selectSourceAudioTrack(MediaSource &, int streamIndex, QString *error = nullptr);

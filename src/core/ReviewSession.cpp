@@ -290,6 +290,7 @@ struct ReviewSession::Impl {
     bool reverseAudio = true;
     bool projectUndo = true;
     bool untrackedDirty = false;
+    Rational defaultTimelineFps = DefaultTimelineFps;
     Rational sequenceFps{24, 1};
     qint64 defaultOffset = 0;
     bool defaultAddTimeline = true;
@@ -836,7 +837,7 @@ void ReviewSession::newProject() {
     d->path.clear();
     d->frame = 0;
     d->invalidatePreview();
-    d->project = emptyProject();
+    d->project = emptyProject(d->defaultTimelineFps);
     d->project.sourceRootDirectory = d->defaultSourceRoot;
     for (auto &t : d->project.timelines) {
         t.timecodeOffset = d->defaultOffset;
@@ -2112,6 +2113,10 @@ void ReviewSession::setProjectUndoEnabled(bool enabled) {
 }
 bool ReviewSession::projectUndoEnabled() const {
     return d->projectUndo;
+}
+void ReviewSession::setDefaultTimelineFps(Rational fps) {
+    d->defaultTimelineFps = fps.valid() && fps.num <= 1000000000 && fps.den <= 1000000000
+                                ? fps : DefaultTimelineFps;
 }
 void ReviewSession::setProjectDefaults(Rational fps, qint64 offset, bool addTimeline,
                                        bool activateTimeline, const QString &root) {

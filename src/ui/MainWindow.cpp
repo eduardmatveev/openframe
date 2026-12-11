@@ -1370,6 +1370,7 @@ void MainWindow::createToolbars() {
     m_playbackBar->addWidget(m_timelineFps);
     connect(m_timelineFps, &QComboBox::activated, this, [this](int index) {
         const auto rate = m_timelineFps->itemData(index).value<Rational>();
+        rememberTimelineFps(rate);
         const auto &project = m_session->project();
         const auto *timeline = viewerTimeline(project);
         if (rate.value() == project.fps.value() &&
@@ -3199,6 +3200,12 @@ void MainWindow::revealExportedFile(const QString &path) {
         log(message);
     }
 }
+void MainWindow::rememberTimelineFps(Rational fps) {
+    QSettings settings;
+    settings.setValue("project/timelineFpsNum", fps.num);
+    settings.setValue("project/timelineFpsDen", fps.den);
+    m_session->setDefaultTimelineFps(fps);
+}
 void MainWindow::projectSettingsDialog() {
     const auto &p = m_session->project();
     QDialog dialog(this);
@@ -3230,6 +3237,8 @@ void MainWindow::projectSettingsDialog() {
     Rational fps{fpsNum->value(), fpsDen->value()};
     QSize size(width->value(), height->value());
     bool all = allTimelines->isChecked();
+    if (fps != p.fps)
+        rememberTimelineFps(fps);
     m_session->mutateProject("Project settings", [=](Project &p) {
         p.name = title;
         p.fps = fps;
@@ -3896,6 +3905,9 @@ void MainWindow::applyPreferences() {
                              m_actions["wipeGuides"]->isChecked());
     setBookmarkFilter(BookmarkFilter(std::clamp(s.value("bookmarks/filter", 0).toInt(), 0, 3)));
     m_session->setProjectUndoEnabled(s.value("project/undo", true).toBool());
+    m_session->setDefaultTimelineFps(
+        {s.value("project/timelineFpsNum", DefaultTimelineFps.num).toLongLong(),
+         s.value("project/timelineFpsDen", DefaultTimelineFps.den).toLongLong()});
     m_session->setProjectDefaults({s.value("project/sequenceFpsNum", 24).toLongLong(),
                                    s.value("project/sequenceFpsDen", 1).toLongLong()},
                                   s.value("project/firstDisplayedFrame", 0).toLongLong(),
