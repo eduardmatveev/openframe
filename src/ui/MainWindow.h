@@ -69,7 +69,7 @@ class MainWindow final : public QMainWindow {
     void refreshNotes();
     void refreshClips();
     void refreshViewerSelectors();
-    void importMediaPaths(const QStringList &paths);
+    void importMediaPaths(const QStringList &paths, bool assignFirstFreePane = false);
     void refreshTransportState();
     void importFiles();
     void importFolder();
@@ -144,6 +144,7 @@ class MainWindow final : public QMainWindow {
     QToolBar *m_annotationBar;
     QToolBar *m_annotationOptions;
     QComboBox *m_viewerSelectors[4]{};
+    QComboBox *m_timelineFps;
     QComboBox *m_speed;
     QComboBox *m_loop;
     QComboBox *m_bookmarkFilterCombo;

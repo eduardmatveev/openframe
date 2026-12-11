@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 namespace openframe {
 namespace {
 class PainterState {
@@ -47,19 +48,6 @@ void pane(QPainter &painter, const QRectF &bounds, const QImage &image,
     painter.drawImage(QPointF(-image.width() / 2.0, -image.height() / 2.0), image);
     painter.restore();
 }
-QImage assigned(const Project &p, const QString &assignment, qint64 frame, MediaEngine &engine) {
-    auto e = evaluateAssignment(p, assignment, frame);
-    if (!e)
-        return {};
-    auto s = p.source(e->sourceId);
-    if (!s || s->missing)
-        return {};
-    auto native = engine.nativeFrame(*s, e->sourceFrame);
-    engine.checkCancelled();
-    auto image = ColorPipeline::displayRgba(native, p.viewer.color);
-    engine.checkCancelled();
-    return image;
-}
 void overlay(QPainter &painter, const Project &project, qint64 frame, const QSize &size) {
     auto &v = project.viewer;
     auto w = size.width(), h = size.height();
@@ -70,22 +58,19 @@ void overlay(QPainter &painter, const Project &project, qint64 frame, const QSiz
         painter.setFont(font);
         auto paneIndex = isSinglePaneMode(v.mode) ? activeViewerPane(v) : 0;
         auto owner = viewerPaneOwner(project, paneIndex);
-        frame = viewerPaneFrame(project, frame, paneIndex);
-        auto t = project.timeline(owner);
-        auto source = project.source(owner);
-        auto fps = source ? source->info.fps : t ? t->fps : project.fps;
-        auto millis = (source ? source->info.frameStartUs(frame) : fps.frameToUs(frame)) / 1000;
+        const auto clock = viewerFrameClock(project);
+        const auto millis = clock.timeAt(frame) / 1000;
         auto label = QString("%1  |  %2:%3:%4.%5  |  %6 fps")
-                         .arg(displayFrameNumber(project, owner, frame))
+                         .arg(displayFrameNumber(project, {}, frame))
                          .arg(millis / 3600000, 2, 10, QChar('0'))
                          .arg(millis / 60000 % 60, 2, 10, QChar('0'))
                          .arg(millis / 1000 % 60, 2, 10, QChar('0'))
                          .arg(millis % 1000, 3, 10, QChar('0'))
-                         .arg(fps.value(), 0, 'f', 3);
+                         .arg(clock.fps.value(), 0, 'f', 3);
         if (!v.showOverlay)
             label.clear();
         if (v.showPictureType) {
-            const auto e = evaluateAssignment(project, owner, frame);
+            const auto e = evaluateAssignment(project, owner, sampleOwnerFrame(project, owner, clock, frame));
             const auto media = e ? project.source(e->sourceId) : nullptr;
             const auto type =
                 media ? framePictureType(media->info, e->sourceFrame) : QString("Unknown");
@@ -184,32 +169,46 @@ void drawOverlay(QPainter &p, const OverlaySettings &v, QSize size, MediaEngine 
         }
     }
 }
-} // namespace
-QImage FrameComposer::compose(const Project &p, qint64 frame, MediaEngine &engine,
-                              const QSize &requested, bool annotations, ComparisonLayers *layers) {
-    auto image = composeHighPrecision(p, frame, engine, requested, annotations, layers);
-    // Source-over composition on an opaque canvas keeps every alpha at one.
-    if (p.viewer.background.alphaF() == 1.0f)
-        image.reinterpretAsFormat(QImage::Format_RGBA32FPx4);
-    return ColorPipeline::quantize(image, 8);
-}
-QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, MediaEngine &engine,
-                                           const QSize &requested, bool annotations,
-                                           ComparisonLayers *layers) {
+QImage renderViewer(const Project &p, qint64 frame, MediaEngine &engine, const QSize &requested,
+                    bool annotations, FrameComposer::ComparisonLayers *layers, bool preview) {
     QSize size = requested.isValid() ? requested : p.viewer.outputSize;
     size = size.expandedTo({16, 16}).boundedTo({8192, 8192});
-    QImage out(size, QImage::Format_RGBA32FPx4_Premultiplied);
+    auto &v = p.viewer;
+    // Two float RGBA layers at UHD occupy about 253 MiB.
+    if ((v.mode != ViewerMode::Blend && v.mode != ViewerMode::Wipe) ||
+        qint64(size.width()) * size.height() > 8 * 1024 * 1024)
+        layers = nullptr;
+    bool byteCanvas = preview && (isSinglePaneMode(v.mode) || v.mode == ViewerMode::Grid ||
+                                  v.mode == ViewerMode::Split) &&
+                      v.background.alphaF() == 1.0f && v.overlay.type == OverlayType::Off &&
+                      (!annotations || !v.showAnnotations ||
+                       (p.annotations.isEmpty() && v.annotationBackground.alphaF() == 0.0f));
+    const auto clock = viewerFrameClock(p);
+    std::array<qint64, 4> ownerFrames{};
+    std::array<std::pair<const MediaSource *, qint64>, 4> frames{};
+    for (int n = 0; n < 4; ++n) {
+        if (viewerPaneRect(v, n).isEmpty() || (layers && !(*layers)[n].isNull()))
+            continue;
+        const auto owner = viewerPaneOwner(p, n);
+        ownerFrames[n] = sampleOwnerFrame(p, owner, clock, frame);
+        const auto e = evaluateAssignment(p, owner, ownerFrames[n]);
+        const auto *source = e ? p.source(e->sourceId) : nullptr;
+        if (source && !source->missing) {
+            frames[n] = {source, e->sourceFrame};
+            if (byteCanvas)
+                byteCanvas = ColorPipeline::supportsSdr8(frameColorInfo(source->info, e->sourceFrame));
+            engine.prefetch(*source, {e->sourceFrame});
+        }
+    }
+    const auto format = byteCanvas ? QImage::Format_RGBA8888_Premultiplied
+                                   : QImage::Format_RGBA32FPx4_Premultiplied;
+    QImage out(size, format);
     if (out.isNull())
         throw std::bad_alloc();
     out.fill(p.viewer.background);
     ColorPipeline::tagImage(out, sdrColorInfo(32));
     QPainter painter(&out);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    auto &v = p.viewer;
-    // Two float RGBA layers at UHD occupy about 253 MiB.
-    if ((v.mode != ViewerMode::Blend && v.mode != ViewerMode::Wipe) ||
-        qint64(size.width()) * size.height() > 8 * 1024 * 1024)
-        layers = nullptr;
     PainterState canvasState(painter);
     if (v.panZoom.enabled) {
         painter.translate(size.width() * (.5 + v.panZoom.pan.x()),
@@ -220,14 +219,24 @@ QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, Media
     auto transform = [&](int n) {
         return n < v.transforms.size() ? v.transforms[n] : ViewTransform{};
     };
-    const int paneCount = v.mode == ViewerMode::Grid ? 4 : 2;
-    for (int n = 0; n < paneCount; ++n)
-        if (!viewerPaneRect(v, n).isEmpty() && (!layers || (*layers)[n].isNull())) {
-            auto e = evaluateAssignment(p, viewerPaneOwner(p, n), frame);
-            if (e)
-                if (auto source = p.source(e->sourceId))
-                    engine.prefetch(*source, {e->sourceFrame});
-        }
+    std::array<QImage, 4> sharedImages;
+    auto imageForPane = [&](int n) -> QImage {
+        const auto [source, ordinal] = frames[n];
+        if (!source)
+            return {};
+        if (!sharedImages[n].isNull())
+            return std::move(sharedImages[n]);
+        const auto native = engine.nativeFrame(*source, ordinal);
+        engine.checkCancelled();
+        auto image = byteCanvas ? ColorPipeline::displaySdr8(native, v.color)
+                                : ColorPipeline::displayRgba(native, v.color);
+        engine.checkCancelled();
+        // Only share the source pixels. Each pane still draws its own transform and annotations.
+        for (int next = n + 1; next < 4; ++next)
+            if (frames[next] == frames[n])
+                sharedImages[next] = image;
+        return image;
+    };
     auto drawPane = [&](int n) {
         const auto rect = viewerPaneRect(v, n);
         const QRectF bounds(rect.x() * size.width(), rect.y() * size.height(),
@@ -240,12 +249,10 @@ QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, Media
         }
         const auto owner = viewerPaneOwner(p, n);
         auto paintContents = [&](QPainter &target, const QSize &extent) {
-            pane(target, QRectF(QPointF{}, QSizeF(extent)), assigned(p, owner, frame, engine),
-                 transform(n));
+            pane(target, QRectF(QPointF{}, QSizeF(extent)), imageForPane(n), transform(n));
             if (annotations && v.showAnnotations &&
                 (!p.annotations.isEmpty() || v.annotationBackground.alphaF() > 0.0f)) {
-                target.drawImage(0, 0, renderAnnotationLayer(p, owner, viewerPaneFrame(p, frame, n),
-                                                            extent));
+                target.drawImage(0, 0, renderAnnotationLayer(p, owner, ownerFrames[n], extent));
             }
         };
         // A single opaque pane at its native canvas size can use the output buffer directly.
@@ -255,8 +262,7 @@ QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, Media
             return;
         }
         // Keep each pane's picture and annotations together for comparison and transforms.
-        QImage layer(bounds.size().toSize().expandedTo({1, 1}),
-                     QImage::Format_RGBA32FPx4_Premultiplied);
+        QImage layer(bounds.size().toSize().expandedTo({1, 1}), format);
         if (layer.isNull())
             throw std::bad_alloc();
         layer.fill(v.background);
@@ -297,6 +303,25 @@ QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, Media
     overlay(painter, p, frame, size);
     painter.end();
     return out;
+}
+} // namespace
+
+QImage FrameComposer::compose(const Project &p, qint64 frame, MediaEngine &engine,
+                              const QSize &size, bool annotations, ComparisonLayers *layers, bool playing) {
+    auto image = renderViewer(p, frame, engine, size, annotations, layers, playing);
+    // Drawing over an opaque background keeps the output alpha at one.
+    if (image.format() == QImage::Format_RGBA8888_Premultiplied) {
+        image.reinterpretAsFormat(QImage::Format_RGBA8888);
+        return image;
+    }
+    if (p.viewer.background.alphaF() == 1.0f)
+        image.reinterpretAsFormat(QImage::Format_RGBA32FPx4);
+    return ColorPipeline::quantize(image, 8);
+}
+QImage FrameComposer::composeHighPrecision(const Project &p, qint64 frame, MediaEngine &engine,
+                                           const QSize &size, bool annotations,
+                                           ComparisonLayers *layers) {
+    return renderViewer(p, frame, engine, size, annotations, layers, false);
 }
 void FrameComposer::paintOverlay(QImage &image, const OverlaySettings &settings) {
     ViewerSettings viewer;

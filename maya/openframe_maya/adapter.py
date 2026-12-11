@@ -1,16 +1,21 @@
 """Maya adapter with main-thread host calls and a reconnecting socket worker."""
+import json
 import math
 import os
 import queue
+import re
+import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
+from contextlib import closing, contextmanager
 from .client import (Client, EndpointUnavailable, InstanceSelectionRequired, OpenFrameError,
-                     endpoint_directory, validate_timeout)
+                     discover_endpoints, endpoint_directory, endpoint_process_exited, validate_timeout)
 from .paths import local_path
-from .capture import CaptureResult, CaptureSettings, TimelineSound, MAX_SEQUENCE_FRAMES
+from .capture import CaptureResult, CaptureSettings, TimelineSound, MAX_SEQUENCE_FRAMES, VIEWER_PANES
 
 _DIRECTIONS = {"off", "maya_to_openframe", "openframe_to_maya", "bidirectional"}
 
@@ -40,6 +45,18 @@ class SyncMapping:
         anchor = 1.0 if self.from_range_start else 0.0
         base = review_range_start if self.from_range_start else 0.0
         return (review_frame - base - self.offset) / self.multiplier + anchor
+
+
+@dataclass
+class _CaptureImport:
+    path: str
+    method: str
+    params: dict
+    target: dict
+    callback: object
+    instance: str
+    submitted: bool = False
+    source_id: str = None
 
 
 class MayaHost:
@@ -75,7 +92,8 @@ class MayaHost:
 
     def add_time_callback(self, callback):
         self.assert_main_thread()
-        return self.api.MEventMessage.addEventCallback("timeChanged", lambda *_: callback())
+        return self.api.MDGMessage.addTimeChangeCallback(
+            lambda value, _: callback(value.asUnits(self.api.MTime.uiUnit())))
 
     def remove_callback(self, callback_id):
         self.assert_main_thread()
@@ -156,7 +174,7 @@ class Adapter:
     MAX_SYNC_HZ = 60
 
     def __init__(self, endpoint_path=None, *, host=None, client_factory=None, poll_interval=1 / 60,
-                 timeout=0.75, pin_instance=False, preferred_instance=None):
+                 timeout=0.75, pin_instance=False, preferred_instance=None, temp_directory=None):
         if not 1 / 60 <= poll_interval <= 5:
             raise ValueError("poll_interval must be between 1/60 and 5 seconds")
         timeout = validate_timeout(timeout)
@@ -185,23 +203,23 @@ class Adapter:
         self._pending_remote = None
         self._remote_scheduled = False
         self._last_remote_revision = None
-        self._config = {"direction": "off", "offset": 0.0, "multiplier": 1.0,
+        self._config = {"direction": "bidirectional", "offset": 0.0, "multiplier": 1.0,
                         "fromRangeStart": False, "timeoutSeconds": timeout}
         self._config_revision = -1
         self._config_pending = False
         self._commands = queue.Queue(maxsize=64)
         self._state = {"connected": False, "error": "", "status": {}, "running": False,
                        "phase": "disconnected", "endpoint": None}
-        self._owned_playblasts = {}
-        self._owned_capture_groups = {}
-        self._owned_directories = {}
+        self.temp_directory = temp_directory
+        self._history_path = None
+        self._imports = deque()
 
     @property
     def state(self):
         with self._lock:
             return dict(self._state, config=dict(self._config))
 
-    def start(self, direction="off", mapping=None):
+    def start(self, direction="bidirectional", mapping=None):
         self.host.assert_main_thread()
         if self._thread and self._thread.is_alive():
             if self._stop.is_set():
@@ -266,17 +284,22 @@ class Adapter:
             client.close()
         self._wake.set()
 
-    def _time_changed(self):
+    def _time_changed(self, frame=None):
         self.host.assert_main_thread()
-        snapshot = self.host.snapshot()
+        if frame is None:  # Hosts using the original no-argument callback.
+            frame = self.host.snapshot()["frame"]
         with self._lock:
-            self._snapshot = snapshot
-            if not self._applying and not self._suspended:
-                self._sequence += 1
+            self._snapshot["frame"] = frame
+            if self._applying or self._suspended or self._config["direction"] not in ("maya_to_openframe", "bidirectional"):
+                return
+            self._pending_remote = None
+            self._sequence += 1
         self._wake.set()
 
-    def _queue_remote(self, frame):
+    def _queue_remote(self, frame, sequence=None):
         with self._lock:
+            if self._config["direction"] == "bidirectional" and sequence is not None and sequence != self._sequence:
+                return  # Maya moved while the status request was in flight.
             self._pending_remote = frame
             if self._remote_scheduled:
                 return
@@ -325,7 +348,6 @@ class Adapter:
 
     def _run(self):
         backoff = 0.1
-        next_cycle = 0.0
         while not self._stop.is_set():
             try:
                 if self._client is None:
@@ -353,14 +375,13 @@ class Adapter:
                         self._state.update(connected=True, phase="connected", error="", status=status,
                                            endpoint=self._endpoint_path, instance=self._pinned_instance)
                     backoff = 0.1
-                # Maya callbacks can arrive faster than display refresh. Keep a
-                # strict per-connection budget while coalescing the latest frame.
-                if self._stop.wait(max(0.0, next_cycle - time.monotonic())):
-                    break
-                self._cycle()
-                next_cycle = time.monotonic() + 1 / self.MAX_SYNC_HZ
-                self._wake.wait(self._interval)
                 self._wake.clear()
+                started = time.monotonic()
+                if self._cycle():
+                    # Coalesce a burst, but let the first change after idle wake the worker.
+                    if self._stop.wait(max(0, started + 1 / self.MAX_SYNC_HZ - time.monotonic())):
+                        break
+                self._wake.wait(max(0, started + self._interval - time.monotonic()))
             except (OSError, ValueError, OpenFrameError) as error:
                 with self._lock:
                     self._generation += 1
@@ -391,6 +412,8 @@ class Adapter:
             except queue.Empty:
                 break
             self._complete(callback, error=OpenFrameError("Adapter stopped"))
+        while self._imports:
+            self._finish_import(None, OpenFrameError("Adapter stopped"))
 
     def _cycle(self):
         with self._lock:
@@ -456,10 +479,12 @@ class Adapter:
             self._sent_sequence = sequence
         remote_revision = status.get("frameRevision")
         if direction in ("openframe_to_maya", "bidirectional") and remote_revision != self._last_remote_revision:
-            if status.get("frameOrigin") != self.session_id:
+            if not (send_frame and status.get("syncFrameApplied")) and status.get("frameOrigin") != self.session_id:
                 frame = mapping.to_maya(status["frame"], status.get("rangeIn", 0))
-                self._queue_remote(frame)
+                self._queue_remote(frame, sequence)
         self._last_remote_revision = remote_revision
+        self._advance_import(status)
+        return send_frame
 
     def send_range(self):
         """Explicitly copy Maya range to OpenFrame; never automatic scene edits."""
@@ -486,156 +511,191 @@ class Adapter:
         last = mapping.to_maya(status["rangeOut"], status["rangeIn"])
         self.host.set_range(min(first, last), max(first, last))
 
-    def playblast_directory(self):
-        """Create/return only this adapter session's local capture directory."""
-        self.host.assert_main_thread()
-        api_dir = local_path(endpoint_directory(), directory=True)
-        root = os.path.join(os.path.dirname(api_dir), "playblasts")
-        local_path(root, output=True, directory=True)
-        try:
-            os.mkdir(root)
-        except FileExistsError:
-            pass
-        local_path(root, directory=True)
-        session_dir = os.path.join(root, self.session_id)
-        local_path(session_dir, output=True, directory=True)
-        try:
-            os.mkdir(session_dir)
-        except FileExistsError:
-            pass
-        return local_path(session_dir, directory=True)
+    @staticmethod
+    def default_temp_directory():
+        return os.path.join(os.path.dirname(endpoint_directory()), "playblasts")
 
-    def _query_capture_references(self, callback):
-        """Compact server-side membership queries, including non-first frames."""
-        checks = [("directory", path) for path in self._owned_directories]
-        checks.extend(("path", path) for path in self._owned_playblasts
-                      if os.path.dirname(path) not in self._owned_directories)
-        protected, directories = set(), set()
-        def next_check(index):
-            if index == len(checks):
-                callback(protected, directories, None)
-                return
-            kind, path = checks[index]
-            def received(result, error):
-                if not error and (not isinstance(result, dict) or type(result.get("referenced")) is not bool):
-                    error = OpenFrameError("Invalid path-reference response; captures were preserved")
-                if error:
-                    callback(set(), set(), error)
-                    return
-                if result["referenced"]:
-                    if kind == "directory":
-                        directories.add(path)
-                        protected.update(os.path.normcase(item) for item in self._owned_playblasts
-                                         if os.path.dirname(item) == path)
-                    else:
-                        protected.add(os.path.normcase(path))
-                next_check(index + 1)
+    def playblast_directory(self):
+        self.host.assert_main_thread()
+        if not self.temp_directory:
+            root = self.default_temp_directory()
+            for directory in (os.path.dirname(root), root):
+                os.makedirs(local_path(directory, output=True, directory=True), exist_ok=True)
+            self.temp_directory = root
+        return local_path(self.temp_directory, directory=True)
+
+    @contextmanager
+    def _capture_history(self):
+        if self._history_path is None:
+            directory = local_path(os.path.dirname(endpoint_directory()), output=True, directory=True)
+            os.makedirs(directory, exist_ok=True)
+            self._history_path = os.path.join(directory, "capture-history.sqlite")
+        with closing(sqlite3.connect(local_path(self._history_path, output=True))) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS captures "
+                       "(root TEXT, name TEXT, identity TEXT, PRIMARY KEY(root, name))")
+            yield db
+
+    @staticmethod
+    def _identity(path, directory=False):
+        info = os.stat(local_path(path, output=True, directory=directory), follow_symlinks=False)
+        identity = (info.st_dev, info.st_ino)
+        return identity if directory else identity + (info.st_size, info.st_mtime_ns)
+
+    def _legacy_captures(self, root):
+        # Older releases used playblasts/<session UUID>/<capture UUID> without an index.
+        # Only their exact generated names in the original private folder are eligible.
+        if os.path.normcase(root) != os.path.normcase(self.default_temp_directory()):
+            return
+        for session in os.scandir(root):
+            if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", session.name):
+                continue
             try:
-                self.request("media.pathReferenced", callback=received, **{kind: path})
-            except (OpenFrameError, queue.Full) as error:
-                callback(set(), set(), error)
-        next_check(0)
+                yield session.path, self._identity(session.path, True)
+                for item in os.scandir(session.path):
+                    capture_id, extension = os.path.splitext(item.name)
+                    if not re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", capture_id):
+                        continue
+                    if extension in (".avi", ".webm"):
+                        yield item.path, self._identity(item.path)
+                    elif not extension:
+                        yield item.path, self._identity(item.path, True)
+                        for frame in os.scandir(item.path):
+                            if re.fullmatch(r"frame\.[0-9]{1,12}\.(png|jpg|bmp|tif)", frame.name):
+                                yield frame.path, self._identity(frame.path)
+            except (OSError, ValueError):
+                continue
+
+    def _remember_capture(self, root, paths, sequence):
+        entries = []
+        for path in paths:
+            try:
+                entries.append((path, self._identity(path)))
+            except (OSError, ValueError):
+                continue  # A failed playblast can leave a partial sequence.
+        if sequence:
+            directory = os.path.dirname(paths[0])
+            entries.append((directory, self._identity(directory, True)))
+        with self._capture_history() as db:
+            db.executemany("INSERT OR REPLACE INTO captures VALUES (?, ?, ?)",
+                           ((os.path.normcase(root), os.path.relpath(path, root), json.dumps(identity))
+                            for path, identity in entries))
+
+    def _query_capture_references(self, targets, callback):
+        """Check every open player, including when the Maya window is disconnected."""
+        if not targets:
+            callback(set(), None)
+            return
+
+        def query():
+            protected = set()
+            try:
+                endpoints = discover_endpoints()
+                if self.state["connected"] and self._endpoint_path and self._endpoint_path not in endpoints:
+                    endpoints.append(self._endpoint_path)
+                for endpoint in endpoints:
+                    if endpoint_process_exited(endpoint):
+                        continue
+                    client = Client(endpoint, strict_selection=True, timeout=4)
+                    try:
+                        client.connect()
+                    except EndpointUnavailable:
+                        continue
+                    try:
+                        for path, directory in targets.items():
+                            result = client.call("media.pathReferenced", **{"directory" if directory else "path": path})
+                            if not isinstance(result, dict) or type(result.get("referenced")) is not bool:
+                                raise OpenFrameError("Invalid path-reference response")
+                            if result["referenced"]:
+                                protected.add(path)
+                            if len(targets) > 100:
+                                time.sleep(.01)  # Stay within the API's 120 requests per second.
+                    finally:
+                        client.close()
+            except (OSError, ValueError, OpenFrameError) as error:
+                self.host.schedule(lambda error=error: callback(set(), error))
+            else:
+                self.host.schedule(lambda: callback(protected, None))
+        threading.Thread(target=query, name="OpenFrame-Capture-References", daemon=True).start()
 
     def clear_playblasts(self, *, confirm, callback=None):
-        """Remove unchanged, adapter-owned captures not loaded in OpenFrame.
-
-        Only files created in the private session directory are eligible. A
-        manually chosen output path, another session's files and loaded sources
-        are always preserved. confirm receives the concrete eligible and
-        preserved path lists on the main thread and must return exactly True.
-        Completion callback receives a deletion summary.
-        """
+        """Clear owned, unchanged captures in the selected folder after confirmation."""
         self.host.assert_main_thread()
         if not callable(confirm):
             raise TypeError("A callable confirmation is required")
-        def sources_received(protected, protected_directories, error):
+        root = self.playblast_directory()
+        key = os.path.normcase(root)
+        with self._capture_history() as db:
+            owned = {os.path.join(root, name): tuple(json.loads(identity))
+                     for name, identity in db.execute("SELECT name, identity FROM captures WHERE root=?", (key,))
+                     if not os.path.isabs(name) and ".." not in name.replace("\\", "/").split("/")
+                     and not os.path.splitdrive(name)[0]}
+        owned.update(self._legacy_captures(root))
+
+        def finish(result=None, error=None):
+            if callback:
+                callback(result, error)
+
+        def target(path):
+            parent = os.path.dirname(path)
+            return parent if os.path.basename(path).startswith("frame.") and parent in owned else path
+
+        def unchanged(path):
+            return self._identity(path, len(owned[path]) == 2) == owned[path]
+
+        # Check paths before asking a player about them. A manually removed file
+        # must not make the reference query for every other capture fail.
+        candidates, preserved, missing = [], [], []
+        for path in owned:
+            try:
+                if unchanged(path):
+                    candidates.append(path)
+                else:
+                    preserved.append(path)
+            except FileNotFoundError:
+                missing.append(path)
+            except (ValueError, OSError):
+                preserved.append(path)
+        missing_dirs = {p for p in missing if len(owned[p]) == 2}
+        missing.extend(p for p in preserved if target(p) in missing_dirs)
+        preserved = [p for p in preserved if target(p) not in missing_dirs]
+        changed = set(preserved)
+        preserved.extend(p for p in candidates if target(p) in changed)
+        candidates = [p for p in candidates if target(p) not in changed]
+        candidates.sort(key=lambda p: (len(owned[p]) == 2, -p.count(os.sep)))
+
+        def references(paths, done):
+            self._query_capture_references({target(p): len(owned[target(p)]) == 2 for p in paths}, done)
+
+        def checked(protected, error):
             if error:
-                if callback:
-                    callback(None, error)
-                return
-            removed, preserved, eligible = [], [], []
-            for path, identity in list(self._owned_playblasts.items()):
-                if os.path.normcase(path) in protected:
-                    preserved.append(path)
-                    continue
-                try:
-                    checked = local_path(path)
-                    info = os.stat(checked, follow_symlinks=False)
-                    current = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                    if current != identity:
-                        preserved.append(path)
-                        continue
-                    eligible.append(path)
-                except FileNotFoundError:
-                    self._owned_playblasts.pop(path, None)
-                except (OSError, ValueError):
-                    preserved.append(path)
-            directories = []
-            for path, identity in list(self._owned_directories.items()):
-                if path in protected_directories:
-                    preserved.append(path)
-                    continue
-                try:
-                    checked = local_path(path, directory=True)
-                    info = os.stat(checked, follow_symlinks=False)
-                    if (info.st_dev, info.st_ino) != identity:
-                        preserved.append(path)
-                    else:
-                        directories.append(path)
-                except (OSError, ValueError):
-                    preserved.append(path)
-            if (eligible or directories) and confirm(list(eligible) + directories, list(preserved)) is not True:
-                if callback:
-                    callback({"removed": [], "preserved": preserved + eligible + directories, "cancelled": True}, None)
-                return
-            def delete_checked(referenced, referenced_directories, error):
+                return finish(error=error)
+            eligible = [path for path in candidates if target(path) not in protected]
+            preserved.extend(path for path in candidates if target(path) in protected)
+            if eligible and confirm(eligible, preserved) is not True:
+                return finish({"removed": [], "preserved": preserved + eligible, "cancelled": True})
+
+            def remove(referenced, error):
                 if error:
-                    if callback:
-                        callback(None, error)
-                    return
-                # Query references again after confirmation, then recheck local
-                # path policy and identity before each individual deletion.
+                    return finish(error=error)
+                removed = []
                 for path in eligible:
-                    if os.path.normcase(path) in referenced:
-                        preserved.append(path)
-                        continue
                     try:
-                        checked = local_path(path)
-                        info = os.stat(checked, follow_symlinks=False)
-                        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != self._owned_playblasts.get(path):
+                        if target(path) in referenced or not unchanged(path):
                             preserved.append(path)
                             continue
-                        os.unlink(checked)
-                        del self._owned_playblasts[path]
+                        if len(owned[path]) == 2:
+                            os.rmdir(path)  # A directory containing unrelated files stays in place.
+                        else:
+                            os.unlink(path)
                         removed.append(path)
                     except (OSError, ValueError):
                         preserved.append(path)
-                for path in directories:
-                    if path in referenced_directories:
-                        preserved.append(path)
-                        continue
-                    try:
-                        checked = local_path(path, directory=True)
-                        info = os.stat(checked, follow_symlinks=False)
-                        if (info.st_dev, info.st_ino) != self._owned_directories.get(path):
-                            preserved.append(path)
-                            continue
-                        # Never recurse: untracked or changed files keep the directory intact.
-                        os.rmdir(checked)
-                        del self._owned_directories[path]
-                        removed.append(path)
-                    except (OSError, ValueError):
-                        preserved.append(path)
-                for first, paths in list(self._owned_capture_groups.items()):
-                    if not any(path in self._owned_playblasts for path in paths):
-                        del self._owned_capture_groups[first]
-                if callback:
-                    callback({"removed": removed, "preserved": preserved, "cancelled": False}, None)
-            if eligible or directories:
-                self._query_capture_references(delete_checked)
-            else:
-                delete_checked(protected, protected_directories, None)
-        self._query_capture_references(sources_received)
+                with self._capture_history() as db:
+                    db.executemany("DELETE FROM captures WHERE root=? AND name=? AND identity=?",
+                                   ((key, os.path.relpath(p, root), json.dumps(owned[p])) for p in removed + missing))
+                finish({"removed": removed, "preserved": preserved, "cancelled": False})
+            references(eligible, remove)
+        references(candidates, checked)
 
     def playblast(self, path=None, *, viewer="A", width=CaptureSettings.width, height=CaptureSettings.height,
                   format_name="avi", timecode_offset=False, include_sound=True, callback=None):
@@ -667,8 +727,8 @@ class Adapter:
         settings = settings if settings is not None else CaptureSettings()
         if not isinstance(settings, CaptureSettings):
             raise TypeError("settings must be CaptureSettings")
-        if viewer not in ("A", "B", "None"):
-            raise ValueError("viewer must be A, B or None")
+        if viewer != "None" and viewer not in VIEWER_PANES:
+            raise ValueError("viewer must be A, B, C, D or None")
         if type(timecode_offset) is not bool:
             raise ValueError("timecode_offset must be boolean")
         if callback is not None and not callable(callback):
@@ -697,10 +757,10 @@ class Adapter:
             if not isinstance(sound, TimelineSound):
                 raise TypeError("Maya sound snapshot must be TimelineSound")
             local_path(sound.path)
-        temporary_capture = path is None
+        temp_root = self.playblast_directory() if path is None else None
         if sequence:
-            if temporary_capture:
-                path = os.path.join(self.playblast_directory(), uuid.uuid4().hex)
+            if temp_root:
+                path = os.path.join(temp_root, uuid.uuid4().hex)
             directory = local_path(path, output=True, directory=True)
             if os.path.exists(directory):
                 raise FileExistsError("Image capture requires a new output directory")
@@ -714,12 +774,9 @@ class Adapter:
                           "extension": settings.encoding, "fpsNum": fps_num, "fpsDen": fps_den}
             os.mkdir(directory)
             directory = local_path(directory, directory=True)
-            if temporary_capture:
-                info = os.stat(directory, follow_symlinks=False)
-                self._owned_directories[directory] = (info.st_dev, info.st_ino)
         else:
-            if temporary_capture:
-                path = os.path.join(self.playblast_directory(), uuid.uuid4().hex + "." + settings.format_name)
+            if temp_root:
+                path = os.path.join(temp_root, uuid.uuid4().hex + "." + settings.format_name)
             path = local_path(path, output=True)
             if not path.lower().endswith("." + settings.format_name):
                 raise ValueError("Output extension must match the playblast format")
@@ -745,18 +802,11 @@ class Adapter:
             captured = True
         finally:
             try:
-                if temporary_capture:
-                    for item in expected:
-                        try:
-                            checked = local_path(item)
-                            info = os.stat(checked, follow_symlinks=False)
-                            self._owned_playblasts[checked] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                        except (OSError, ValueError):
-                            pass
-                    self._owned_capture_groups[expected[0]] = expected
                 # Public v1.4.4 behavior: successful capture ends on its first frame.
                 # A failed capture restores the original position instead.
                 self.host.set_time(capture_first if captured else snapshot["frame"])
+                if temp_root:
+                    self._remember_capture(temp_root, expected, sequence)
             finally:
                 with self._lock:
                     self._suspended -= 1
@@ -770,43 +820,72 @@ class Adapter:
         return result
 
     def _import_capture(self, result, viewer, timecode_offset, callback, descriptor=None):
-        actual = result.paths[0]
-        def imported(_result, error):
-            if error:
-                if callback:
-                    callback(None, error)
+        path = result.paths[0]
+        target = {}
+        if viewer != "None":
+            target["pane"] = VIEWER_PANES.index(viewer)
+        if timecode_offset:
+            target["timecodeOffset"] = int(result.first)
+        self._imports.append(_CaptureImport(
+            path, "media.sequenceDescriptor" if descriptor else "media.import",
+            descriptor if descriptor else {"paths": [path]}, target, callback,
+            self.state["status"].get("instance")))
+        self._wake.set()
+
+    def _advance_import(self, status):
+        if not self._imports:
+            return
+        job = self._imports[0]
+        source = error = None
+        try:
+            if job.instance and job.instance != status["instance"]:
+                raise OpenFrameError("The OpenFrame instance changed during playblast import")
+            if status["busy"]:
                 return
-            # Import indexing is asynchronous. Poll from worker, never block Maya.
-            deadline = time.monotonic() + 120
-            def sources_ready(sources, failure):
-                if failure:
-                    if callback:
-                        callback(None, failure)
-                    return
-                source = next((item for item in sources if os.path.normcase(os.path.abspath(item.get("path", ""))) == os.path.normcase(actual)), None)
-                if source:
-                    if timecode_offset:
-                        self.request("timecode.set", id=source["id"], offset=int(result.first), enabled=True)
-                    if viewer != "None":
-                        self.request("viewer.assign", pane=0 if viewer == "A" else 1, id=source["id"])
-                    self.request("window.activate")
-                    if callback:
-                        callback(source, None)
-                elif time.monotonic() < deadline:
-                    def import_status(status, status_error):
-                        error = status_error
-                        if not error and not status.get("busy", False) and status.get("lastError"):
-                            error = OpenFrameError("Playblast import failed: " + status["lastError"])
-                        if error:
-                            if callback:
-                                callback(None, error)
-                        else:
-                            self.request("objects.list", callback=sources_ready, type="source")
-                    self.request("status", callback=import_status)
-                elif callback:
-                    callback(None, OpenFrameError("Playblast import timed out"))
-            self.request("objects.list", callback=sources_ready, type="source")
-        if descriptor is not None:
-            self.request("media.sequenceDescriptor", callback=imported, **descriptor)
-        else:
-            self.request("media.import", callback=imported, paths=[actual])
+            call = self._client.call
+            if not job.submitted:
+                job.instance = status["instance"]
+                params = dict(job.params)
+                if status.get("importTarget"):
+                    params["target"] = job.target
+                # The player may accept the file even if the reply is lost.
+                job.submitted = True
+                try:
+                    reply = call(job.method, **params)
+                except OpenFrameError as exc:
+                    if exc.code == -32010 and str(exc) == "The session is busy":
+                        job.submitted = False
+                        return
+                    raise
+                job.source_id = reply.get("sourceId")
+                return
+
+            if job.source_id:
+                source = call("object.get", id=job.source_id)
+            else:
+                sources = call("objects.list", type="source")
+                source = next((s for s in reversed(sources) if os.path.normcase(os.path.abspath(s["path"]))
+                               == os.path.normcase(job.path)), None)
+            if not source:
+                raise OpenFrameError("Playblast import failed: " + (status.get("lastError") or job.path))
+            if not status.get("importTarget"):
+                if "timecodeOffset" in job.target:
+                    call("timecode.set", id=source["id"], offset=job.target["timecodeOffset"], enabled=True)
+                if "pane" in job.target:
+                    try:
+                        call("viewer.assign", id=source["id"], pane=job.target["pane"], show=True)
+                    except OpenFrameError as exc:
+                        if exc.code != -32602 or str(exc) != "Unknown parameter: show":
+                            raise
+                        call("viewer.assign", id=source["id"], pane=job.target["pane"])
+            call("window.activate")
+        except OpenFrameError as exc:
+            if not self._client.connected:
+                raise  # Reconcile this job after reconnecting to the same player.
+            source, error = None, exc
+        self._finish_import(source, error)
+
+    def _finish_import(self, source, error):
+        callback = self._imports.popleft().callback
+        if callback:
+            self.host.schedule(lambda: callback(source, error))

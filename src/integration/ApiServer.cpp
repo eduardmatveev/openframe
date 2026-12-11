@@ -84,6 +84,21 @@ qint64 integer(const QJsonObject &p, const char *key, qint64 fallback = 0,
         invalid(QStringLiteral("Integer required: %1").arg(QLatin1String(key)));
     return static_cast<qint64>(value);
 }
+ImportTarget importTarget(const QJsonObject &params) {
+    ImportTarget target;
+    if (!params.contains("target"))
+        return target;
+    if (!params["target"].isObject())
+        invalid("target must be an object");
+    const auto options = params["target"].toObject();
+    keys(options, {"pane", "timecodeOffset"});
+    if (options.contains("pane"))
+        target.pane = static_cast<int>(integer(options, "pane", 0, 0, 3));
+    if (options.contains("timecodeOffset"))
+        target.timecodeOffset = integer(options, "timecodeOffset");
+    target.sourceId = newId();
+    return target;
+}
 qint64 exactAudioOffset(const QJsonObject &p) {
     const auto value = p.value("offsetUs");
     qint64 result = 0;
@@ -130,7 +145,8 @@ bool secureEqual(const QByteArray &a, const QByteArray &b) {
         different |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
     return different == 0;
 }
-const QStringList viewerModeNames{"single", "ab", "wipe", "blend", "split", "grid", "single_b"};
+const QStringList viewerModeNames{"single", "ab", "wipe", "blend", "split", "grid", "single_b",
+                                  "single_c", "single_d"};
 const QStringList overlayTypes{"off",     "safeArea", "grid", "center", "dynamicSymmetry",
                                "phiGrid", "custom",   "image"};
 const QStringList overlayShapeTypes{"line", "rectangle", "ellipse", "polygon", "text"};
@@ -712,6 +728,7 @@ void ApiServer::processLine(QTcpSocket *socket, const QByteArray &line) {
 QJsonObject ApiServer::status(const QString &mayaId) const {
     const auto &p = m_session->project();
     QJsonObject result{{"api", 1},
+                       {"importTarget", true},
                        {"instance", m_instanceId},
                        {"frame", m_session->currentFrame()},
                        {"frameRevision", static_cast<qint64>(m_frameRevision)},
@@ -816,7 +833,7 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
                     (frame - (relative ? 1.0 : 0.0)) * config["multiplier"].toDouble(1.0) +
                     config["offset"].toDouble() + (relative ? m_session->project().rangeIn : 0);
                 m_currentOrigin = id;
-                m_session->seek(static_cast<qint64>(std::llround(mapped)), false);
+                m_session->syncFrame(static_cast<qint64>(std::llround(mapped)));
                 applied = true;
             }
         }
@@ -877,7 +894,8 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
     }
     if (method == "media.sequenceDescriptor") {
         keys(p, {"directory", "baseName", "first", "last", "padding", "extension", "fpsNum",
-                 "fpsDen"});
+                 "fpsDen", "target"});
+        const auto target = importTarget(p);
         for (const char *key : {"first", "last", "fpsNum", "fpsDen"})
             if (!p.contains(QLatin1String(key)))
                 invalid(QStringLiteral("Required parameter: %1").arg(QLatin1String(key)));
@@ -921,18 +939,23 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
         // checks every expected path before committing one complete source and
         // repeats the guard before decoding images. No directory glob is used.
         m_lastError.clear();
-        m_session->importImageSequence(paths, fps);
-        return QJsonObject{
-            {"accepted", true}, {"busy", m_session->busy()}, {"frameCount", paths.size()}};
+        m_session->importImageSequence(paths, fps, target);
+        QJsonObject reply{{"accepted", true}, {"busy", m_session->busy()}, {"frameCount", paths.size()}};
+        if (!target.sourceId.isEmpty())
+            reply["sourceId"] = target.sourceId;
+        return reply;
     }
     if (method == "media.import" || method == "media.sequence") {
         if (method == "media.import")
-            keys(p, {"paths"});
+            keys(p, {"paths", "target"});
         else
             keys(p, {"paths", "fpsNum", "fpsDen"});
+        const auto target = importTarget(p);
         const auto value = p.value("paths");
         if (!value.isArray() || value.toArray().isEmpty() || value.toArray().size() > 256)
             invalid("paths must contain 1..256 local files");
+        if (!target.sourceId.isEmpty() && value.toArray().size() != 1)
+            invalid("An import target requires a single source");
         QStringList paths;
         for (const auto path : value.toArray()) {
             if (!path.isString())
@@ -950,8 +973,11 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
             m_session->importImageSequence(paths, Rational{integer(p, "fpsNum", 24, 1, 240000),
                                                            integer(p, "fpsDen", 1, 1, 10000)});
         else
-            m_session->importMedia(paths);
-        return QJsonObject{{"accepted", true}, {"busy", m_session->busy()}};
+            m_session->importMedia(paths, target);
+        QJsonObject reply{{"accepted", true}, {"busy", m_session->busy()}};
+        if (!target.sourceId.isEmpty())
+            reply["sourceId"] = target.sourceId;
+        return reply;
     }
     if (method == "media.setAudioOffset") {
         keys(p, {"id", "offsetUs"});
@@ -1370,12 +1396,12 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
                                                     : QString());
     }
     if (method == "viewer.assign") {
-        keys(p, {"pane", "id"});
+        keys(p, {"pane", "id", "show"});
         const int pane = static_cast<int>(integer(p, "pane", 0, 0, 3));
         const auto id = str(p, "id", false, 128);
         if (!id.isEmpty() && !knownOwner(m_session->project(), id))
             invalid("Viewer assignment does not exist");
-        m_session->assignViewer(pane, id);
+        m_session->assignViewer(pane, id, boolean(p, "show"));
         return objectById(m_session->project(), id);
     }
     if (method == "overlays.get" || method == "overlays.set") {
@@ -1399,7 +1425,7 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
         const auto &viewer = m_session->project().viewer;
         return QJsonObject{
             {"mode", viewerModeNames.value(static_cast<int>(viewer.mode))},
-            {"activePane", viewer.activePane},
+            {"activePane", activeViewerPane(viewer)},
             {"wipe", viewer.wipe},
             {"wipePivotY", viewer.wipePivotY},
             {"wipeAngleDegrees", viewer.wipeAngleDegrees},
@@ -1787,7 +1813,7 @@ QJsonValue ApiServer::dispatch(const QString &method, const QJsonObject &p, Conn
             invalid("Only one Maya session per connection");
         if (m_maya.contains(id) && m_maya[id].value("connected").toBool() && c.mayaId != id)
             failed("Maya session ID is already connected");
-        QJsonObject config{{"direction", "off"},
+        QJsonObject config{{"direction", "bidirectional"},
                            {"offset", 0},
                            {"multiplier", 1},
                            {"fromRangeStart", false},

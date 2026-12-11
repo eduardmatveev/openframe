@@ -2,6 +2,8 @@
 #include <QEventLoop>
 #include <QTimer>
 #include <QSignalSpy>
+#include <QSemaphore>
+#include <atomic>
 #include <QJsonArray>
 #include <QTemporaryDir>
 #include <future>
@@ -38,7 +40,8 @@ class ScrubbingTests : public QObject {
             p.viewer.outputSize = {32, 32};
             p.viewer.showOverlay = false;
         });
-        for (bool step : {false, true}) {
+        enum class Move { Seek, Step, Maya };
+        for (auto move : {Move::Seek, Move::Step, Move::Maya}) {
             session.seek(0, false);
             QTRY_COMPARE_WITH_TIMEOUT(session.audioDiagnostics()["renderedFrame"].toInteger(),
                                       qint64(0), 5000);
@@ -57,15 +60,20 @@ class ScrubbingTests : public QObject {
                 entered->set_value();
                 wait.wait();
             });
-            session.navigate(1, false);
+            if (move == Move::Maya)
+                session.syncFrame(1);
+            else
+                session.navigate(1, false);
             QVERIFY(enteredFuture.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
             QVector<qint64> delivered;
             auto connection =
                 connect(&session, &ReviewSession::imageReady, &session, [&](const QImage &) {
                     delivered.append(session.audioDiagnostics()["renderedFrame"].toInteger());
                 });
-            if (step)
+            if (move == Move::Step)
                 session.step(1);
+            else if (move == Move::Maya)
+                session.syncFrame(2);
             else
                 session.seek(2, true);
             release->set_value();
@@ -73,7 +81,7 @@ class ScrubbingTests : public QObject {
             QTRY_COMPARE_WITH_TIMEOUT(session.audioDiagnostics()["renderedFrame"].toInteger(),
                                       qint64(2), 5000);
             disconnect(connection);
-            QVERIFY(!delivered.contains(1));
+            QCOMPARE(delivered.contains(1), move == Move::Maya);
             QVERIFY(delivered.contains(2));
             QCOMPARE(session.displayImage().pixelColor(16, 16), QColor(Qt::blue));
         }
@@ -84,6 +92,98 @@ class ScrubbingTests : public QObject {
         QCOMPARE(moved.size(), 1);
         QTRY_COMPARE_WITH_TIMEOUT(session.audioDiagnostics()["renderedFrame"].toInteger(),
                                   qint64(1), 5000);
+        // Maya supplies absolute frames even when local navigation is range-locked.
+        session.setRange(0, 1);
+        session.setLockStepScrubToRange(true);
+        moved.clear();
+        session.syncFrame(2);
+        session.syncFrame(2);
+        QCOMPARE(moved.size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(session.audioDiagnostics()["renderedFrame"].toInteger(),
+                                  qint64(2), 5000);
+        QCOMPARE(session.displayImage().pixelColor(16, 16), QColor(Qt::blue));
+    }
+    void slowGridFramesStillReachTheScreen_data() {
+        QTest::addColumn<QString>("action");
+        for (const auto *action : {"drag", "maya", "play", "reverse", "drag-during-play", "maya-during-play"})
+            QTest::newRow(action) << QString::fromLatin1(action);
+    }
+    void slowGridFramesStillReachTheScreen() {
+        QFETCH(QString, action);
+        QTemporaryDir dir;
+        const QList<QColor> colors{Qt::red, Qt::green, Qt::blue, Qt::yellow};
+        QStringList paths;
+        for (const auto &color : colors) {
+            QImage image(16, 16, QImage::Format_RGB32);
+            image.fill(color);
+            const auto path = dir.filePath(QString::number(paths.size()) + ".bmp");
+            QVERIFY(image.save(path));
+            paths.append(path);
+        }
+        auto project = emptyProject();
+        project.viewer.mode = ViewerMode::Grid;
+        project.viewer.outputSize = {64, 64};
+        project.viewer.showOverlay = false;
+        project.loopMode = LoopMode::Once;
+        for (int pane = 0; pane < 2; ++pane) {
+            QStringList frames;
+            for (int f = 0; f < 96; ++f)
+                frames.append(paths[(pane + f) % 4]);
+            auto source = probeImageSequence(frames, {24, 1});
+            project.sources.append(source);
+            project.viewer.assignments.append(source.id);
+        }
+        // C and D follow the active timeline, which shows A two source frames ahead.
+        Clip clip;
+        clip.id = newId();
+        clip.sourceId = project.sources.first().id;
+        clip.inFrame = 2;
+        project.timelines.first().clips.append(clip);
+        ReviewSession session;
+        session.setAudioEnabled(false);
+        session.mutateProject("Grid fixture", [&](Project &p) { p = project; });
+        session.seek(40, false);
+        QTRY_COMPARE_WITH_TIMEOUT(session.audioDiagnostics()["renderedFrame"].toInteger(), qint64(40), 5000);
+        QVector<qint64> shown;
+        connect(&session, &ReviewSession::imageReady, &session, [&](const QImage &image) {
+            const auto f = session.audioDiagnostics()["renderedFrame"].toInteger();
+            const int offsets[] = {0, 1, 2, 2};
+            for (int pane = 0; pane < 4; ++pane)
+                QCOMPARE(image.pixelColor(16 + (pane % 2) * 32, 16 + (pane / 2) * 32),
+                         colors[(f + offsets[pane]) % 4]);
+            shown.append(f);
+        });
+
+        const bool playback = action == "play" || action == "reverse" || action.endsWith("-during-play");
+        const bool drag = action.startsWith("drag"), maya = action.startsWith("maya");
+        session.setPlaybackRate(action == "reverse" ? -1.0 : 1.0);
+        std::atomic<qint64> started{-1};
+        auto resume = std::make_shared<QSemaphore>();
+        ReviewSessionTestAccess::beforeNextComposition(session, [resume, &started](qint64 f) {
+            started.store(f);
+            resume->tryAcquire(1, 5000);
+        });
+        if (playback)
+            session.play();
+        else if (maya)
+            session.syncFrame(41);
+        else
+            session.navigate(41, false);
+        QTRY_VERIFY_WITH_TIMEOUT(started.load() >= 0, 3000);
+        for (int f = 42; f < 50; ++f) {
+            if (drag)
+                session.navigate(f, false);
+            else if (maya)
+                session.syncFrame(f);
+            QTest::qWait(16);
+        }
+        const auto inFlight = started.load();
+        QVERIFY(session.currentFrame() != inFlight);
+        resume->release();
+        QTRY_VERIFY_WITH_TIMEOUT(shown.contains(inFlight) && shown.size() >= 2, 3000);
+        session.pause();
+        session.seek(61, false);
+        QTRY_COMPARE_WITH_TIMEOUT(shown.last(), qint64(61), 5000);
     }
     void cancelledGopDecodeResumesExactly() {
         const auto path = QStringLiteral(OPENFRAME_FIXTURES_DIR) + "/sync24-bframes.mp4";

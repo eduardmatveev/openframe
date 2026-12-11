@@ -28,6 +28,8 @@ class ColorPipeline {
     // by (2^componentBits-1), including exact endpoints in high-bit PNG output.
     static QImage encodedRgba(const VideoFrame &);
     static QImage displayRgba(const VideoFrame &, const ColorSettings & = {});
+    static bool supportsSdr8(const VideoColorInfo &);
+    static QImage displaySdr8(const VideoFrame &, const ColorSettings &);
     static QImage convertEncoded(const QImage &, const VideoColorInfo &source,
                                  const VideoColorInfo &target, const ColorSettings & = {},
                                  bool toneMap = false);

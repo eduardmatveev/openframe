@@ -6,6 +6,18 @@
 #include <algorithm>
 #include <cmath>
 namespace openframe {
+namespace {
+QString clipStripOwner(const Project &project) {
+    const auto &viewer = project.viewer;
+    return viewerPaneOwner(project, isSinglePaneMode(viewer.mode) ? activeViewerPane(viewer)
+                                                                 : primaryViewerPane(viewer));
+}
+QString clipLabel(const ViewerSettings &viewer, const QString &name, const QString &sourceId,
+                  const QString &timelineId = {}) {
+    const auto panes = assignedViewerNames(viewer, sourceId, timelineId);
+    return panes.isEmpty() ? name : QString("[%1] %2").arg(panes, name);
+}
+} // namespace
 TimelineWidget::TimelineWidget(ReviewSession *s, QWidget *p) : QWidget(p), m_session(s) {
     setObjectName("globalTimeControl");
     setFixedHeight(72);
@@ -49,21 +61,26 @@ void TimelineWidget::paintEvent(QPaintEvent *) {
     p.fillRect(QRectF(xAt(pr.rangeIn), lineY, std::max(1.0, xAt(rangeEnd) - xAt(pr.rangeIn)), 10),
                QColor("#5c646d"));
     if (!m_rangeOnly) {
-        if (auto tl = pr.activeTimeline()) {
+        auto drawClip = [&](qint64 first, qint64 length, int index, const QString &label) {
+            const double x = xAt(first);
+            const QRectF bounds(x, 52, std::max(1.0, xAt(first + length) - x - 1), 16);
+            p.fillRect(bounds, index % 2 ? QColor("#475b68") : QColor("#506775"));
+            p.setPen(QColor("#c3ccd2"));
+            p.drawText(bounds.adjusted(4, 0, -1, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
+        };
+        const auto owner = clipStripOwner(pr);
+        if (auto source = pr.source(owner)) {
+            drawClip(0, duration, 0, clipLabel(pr.viewer, source->name, source->id));
+        } else if (auto tl = pr.timeline(owner)) {
             qint64 offset = 0;
             int index = 0;
             for (const auto &c : tl->clips) {
-                auto n = clipDurationFrames(pr, *tl, c);
-                QColor col = index % 2 ? QColor("#475b68") : QColor("#506775");
-                p.fillRect(
-                    QRectF(xAt(offset), 52, std::max(1.0, xAt(offset + n) - xAt(offset) - 1), 16),
-                    col);
-                p.setPen(QColor("#c3ccd2"));
-                p.drawText(QRectF(xAt(offset) + 4, 52,
-                                  std::max(0.0, xAt(offset + n) - xAt(offset) - 6), 16),
-                           Qt::AlignVCenter | Qt::AlignLeft, c.name);
-                offset += n;
-                ++index;
+                const auto length = clipDurationFrames(pr, *tl, c);
+                const auto clipSource = c.name.isEmpty() ? pr.source(c.sourceId) : nullptr;
+                const auto label = clipLabel(pr.viewer, clipSource ? clipSource->name : c.name,
+                                             c.sourceId, tl->id);
+                drawClip(offset, length, index++, label);
+                offset += length;
             }
         }
     }
@@ -142,10 +159,21 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent *e) {
     else if (m_drag == Drag::RangeOut)
         m_session->setRange(m_session->project().rangeIn,
                             std::max(f, m_session->project().rangeIn));
-    else
-        setToolTip(
-            QString("Frame %1")
-                .arg(displayFrameNumber(m_session->project(), m_session->activeOwnerId(), f)));
+    else {
+        const auto &project = m_session->project();
+        auto tip = QString("Frame %1").arg(displayFrameNumber(project, m_session->activeOwnerId(), f));
+        if (!m_rangeOnly && e->position().y() >= 52) {
+            const auto owner = clipStripOwner(project);
+            auto source = project.source(owner);
+            if (!source) {
+                if (auto clip = evaluateTimeline(project, owner, f))
+                    source = project.source(clip->sourceId);
+            }
+            if (source)
+                tip += "\n" + clipLabel(project.viewer, source->name, source->id, owner);
+        }
+        setToolTip(tip);
+    }
 }
 void TimelineWidget::mouseReleaseEvent(QMouseEvent *event) {
     if (m_drag == Drag::Seek && event->button() == Qt::LeftButton) {

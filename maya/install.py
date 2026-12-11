@@ -62,7 +62,8 @@ def install():
     controller = getattr(old_ui, '_controller', None)
     if controller:
         controller.close()
-        if cmds.window(controller.window, exists=True):
+        if (cmds.workspaceControl(controller.window, exists=True)
+                or cmds.window(controller.window, exists=True)):
             cmds.deleteUI(controller.window)
     for name in list(sys.modules):
         if any(name == package or name.startswith(package + '.') for package in packages):

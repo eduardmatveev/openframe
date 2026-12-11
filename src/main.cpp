@@ -69,7 +69,7 @@ QImage syntheticFrame(int frame) {
     p.drawText(QPointF(26, 34), "OPENFRAME  /  SYNTHETIC WALK STUDY");
     p.setFont(QFont("Consolas", 11));
     p.drawText(QRectF(700, 16, 230, 28), Qt::AlignRight,
-               QString("FRAME %1  ·  24 FPS").arg(frame + 1, 3, 10, QChar('0')));
+               QString("FRAME %1  ·  24 FPS").arg(frame, 3, 10, QChar('0')));
     return image;
 }
 } // namespace
@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("OpenFrame");
     QCoreApplication::setApplicationName("OpenFrame");
-    QCoreApplication::setApplicationVersion("0.4.4");
+    QCoreApplication::setApplicationVersion("0.4.14");
     app.setWindowIcon(QIcon(QStringLiteral(":/openframe/player.svg")));
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QCommandLineParser parser;
@@ -85,6 +85,7 @@ int main(int argc, char **argv) {
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addOption({"no-api", "Do not start the local integration server."});
+    parser.addOption({"assign-free-viewer", "Assign each opened video to the first available viewer."});
     parser.addOption({"no-settings", "Use isolated temporary settings."});
     parser.addOption(
         {"quit-after", "Exit automatically after a number of milliseconds.", "milliseconds"});
@@ -313,13 +314,14 @@ int main(int argc, char **argv) {
                            [finish] { finish(false, "Synthetic UI check timed out."); });
     } else {
         QStringList files = parser.positionalArguments();
+        const bool assignFirstFreePane = parser.isSet("assign-free-viewer");
         if (!files.isEmpty())
-            QTimer::singleShot(0, &session, [&session, files] {
+            QTimer::singleShot(0, &session, [&session, files, assignFirstFreePane] {
                 if (files.size() == 1 && (files.first().endsWith(".oframe", Qt::CaseInsensitive) ||
                                           files.first().endsWith(".json", Qt::CaseInsensitive)))
                     session.openProject(files.first());
                 else
-                    session.importMedia(files);
+                    session.importMedia(files, {.assignFirstFreePane = assignFirstFreePane});
             });
     }
     if (parser.isSet("quit-after")) {

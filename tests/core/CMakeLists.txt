@@ -22,5 +22,5 @@ target_compile_definitions(openframe_scrub_tests PRIVATE OPENFRAME_TESTING OPENF
 if(MSVC)
     target_compile_options(openframe_scrub_tests PRIVATE /utf-8 /EHsc)
 endif()
-add_test(NAME openframe_scrub COMMAND openframe_scrub_tests hardSeekRejectsUnfinishedDrag cancelledGopDecodeResumesExactly)
+add_test(NAME openframe_scrub COMMAND openframe_scrub_tests hardSeekRejectsUnfinishedDrag slowGridFramesStillReachTheScreen cancelledGopDecodeResumesExactly)
 set_tests_properties(openframe_scrub PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)

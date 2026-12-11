@@ -1,6 +1,10 @@
 #include <QtTest>
 #include <QAction>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
 #include <QImage>
 #include <QFile>
 #include <QLineEdit>
@@ -26,11 +30,15 @@
 #include <QColorSpace>
 #include <QDialogButtonBox>
 #include <QTabWidget>
+#include <QToolBar>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <memory>
 #include <cmath>
 #include "core/ReviewSession.h"
 #include "media/MediaDecoder.h"
+#include "media/Exporter.h"
+#include "media/FrameComposer.h"
 #include "ui/MainWindow.h"
 #include "ui/ViewerWidget.h"
 #include "ui/TimelineWidget.h"
@@ -60,7 +68,7 @@ class ViewerPaintProbe final : public QObject {
         clock.start();
         viewer->installEventFilter(this);
         connect(session, &ReviewSession::imageReady, this, [this, session] {
-            m_frame = session->audioDiagnostics().value("renderedFrame").toInteger(-1);
+            m_frame = session->renderedFrame();
             m_readyNs = clock.nsecsElapsed();
             ++m_serial;
         });
@@ -189,6 +197,96 @@ class UiTests final : public QObject {
         active->trigger();
         QCOMPARE(activeViewerPane(m_session->project().viewer), 0);
     }
+    void droppedVideosTakeTheFirstFreeViewer() {
+        ExportSettings video;
+        video.path = m_temp.filePath("drop-fixture.mkv");
+        video.videoCodec = "ffv1";
+        video.size = {64, 36};
+        video.lastFrame = 1;
+        video.includeAudio = false;
+        exportProject(m_session->project(), video, {}, {});
+        QList<QUrl> files;
+        for (int n = 0; n < 5; ++n) {
+            const auto path = m_temp.filePath(QString("drop-%1.mkv").arg(n));
+            QVERIFY(QFile::copy(video.path, path));
+            files << QUrl::fromLocalFile(path);
+        }
+
+        m_session->newProject();
+        auto table = m_window->findChild<QTableWidget *>("clipTable");
+        auto tree = m_window->findChild<QTreeWidget *>("projectTree");
+        QVERIFY(table && tree);
+        auto drop = [](QWidget *widget, const QList<QUrl> &urls) {
+            QMimeData mime;
+            mime.setUrls(urls);
+            QDragEnterEvent enter({8, 8}, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(widget, &enter);
+            QVERIFY(enter.isAccepted());
+            QDropEvent event(QPointF(8, 8), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(widget, &event);
+            QVERIFY(event.isAccepted());
+        };
+        drop(m_window->viewer(), files.mid(0, 2));
+        drop(tree->viewport(), files.mid(2));
+        QTRY_COMPARE_WITH_TIMEOUT(table->rowCount(), 5, 10000);
+        const QStringList labels{"A", "B", "C", "D", "—"};
+        for (int i = 0; i < files.size(); ++i) {
+            QCOMPARE(table->item(i, 0)->text(), files[i].fileName());
+            QCOMPARE(table->item(i, 3)->text(), labels[i]);
+        }
+
+        m_session->assignViewer(1, {});
+        const auto before = m_session->project().viewer.assignments;
+        drop(m_window.get(), {files.last()});
+        QTRY_COMPARE_WITH_TIMEOUT(table->rowCount(), 6, 10000);
+        auto expected = before;
+        expected[1] = m_session->project().sources.last().id;
+        QCOMPARE(m_session->project().viewer.assignments, expected);
+        QCOMPARE(table->item(5, 3)->text(), QString("B"));
+        m_session->undoStack()->undo();
+        QCOMPARE(table->rowCount(), 5);
+        QCOMPARE(m_session->project().viewer.assignments, before);
+
+        const auto &project = m_session->project();
+        m_session->appendSource(project.sources.first().id, project.activeTimelineId, true);
+        QCOMPARE(project.viewer.assignments, before);
+        m_session->appendSource(project.sources.last().id, project.activeTimelineId, true);
+        QCOMPARE(project.viewer.assignments.value(1), project.sources.last().id);
+    }
+    void timelineShowsTheAssignedSourceAndViewerLetters() {
+        const auto first = m_session->project().sources.first();
+        auto second = first;
+        second.id = newId();
+        second.name = "New take";
+        const auto timeline = m_session->project().activeTimelineId;
+        m_session->mutateProject("Add another take", [&](Project &p) {
+            p.sources.append(second);
+            Clip clip;
+            clip.id = newId();
+            clip.sourceId = second.id;
+            clip.name = second.name;
+            p.timelines[0].clips.append(clip);
+        });
+        m_session->assignViewer(1, first.id, true);
+        m_session->assignViewer(2, second.id, true);
+        m_session->assignViewer(3, second.id, true);
+        QCOMPARE(m_session->activeOwnerId(), second.id);
+        auto clips = m_window->findChild<QTableWidget *>("clipTable");
+        auto strip = m_window->findChild<TimelineWidget *>("globalTimeControl");
+        QVERIFY(clips && strip);
+        QCOMPARE(clips->rowCount(), 2);
+        QCOMPARE(clips->item(0, 3)->text(), QString("B"));
+        QCOMPARE(clips->item(1, 3)->text(), QString("C, D"));
+        QTest::mouseMove(strip, QPoint(strip->width() / 2, 60));
+        QVERIFY(strip->toolTip().contains("[C, D] New take"));
+        command("grid")->trigger();
+        m_session->assignViewer(0, timeline, true);
+        QCOMPARE(clips->item(0, 3)->text(), QString("A, B"));
+        QCOMPARE(clips->item(1, 3)->text(), QString("A, C, D"));
+        m_session->assignViewer(2, first.id, true);
+        QCOMPARE(clips->item(0, 3)->text(), QString("A, B, C"));
+        QCOMPARE(clips->item(1, 3)->text(), QString("A, D"));
+    }
     void transparencyUpdatesBeforeSliderRelease() {
         const QString sourceA = m_session->project().sources.first().id;
         const QString path = m_temp.filePath("white-comparison.bmp");
@@ -316,7 +414,7 @@ class UiTests final : public QObject {
         }
         m_session->setAudioEnabled(false);
         m_session->seek(0, false);
-        QTRY_COMPARE_WITH_TIMEOUT(m_session->audioDiagnostics().value("renderedFrame").toInteger(),
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->renderedFrame(),
                                   0, 10000);
         const qint64 lastFrame = m_session->durationFrames() - 1;
         QVERIFY(lastFrame >= 10);
@@ -397,6 +495,36 @@ class UiTests final : public QObject {
         qInfo().noquote() << "SCRUB_UI " << QJsonDocument(report).toJson(QJsonDocument::Compact);
         QVERIFY2(paintedDuringDrag.size() >= 8, "Video only updated after the drag stopped");
         QVERIFY(releaseMs >= 0 && releaseMs < 1000);
+    }
+    void gridPlaybackReachesNormalViewerPaint() {
+        const auto path = qEnvironmentVariable("OPENFRAME_UI_SCRUB_PROJECT");
+        if (!path.isEmpty())
+            QVERIFY(m_session->openProject(path));
+        command("grid")->trigger();
+        QCOMPARE(m_session->project().viewer.mode, ViewerMode::Grid);
+        m_session->setAudioEnabled(false);
+        m_session->setLoopMode(LoopMode::Once);
+        for (bool reverse : {false, true}) {
+            const auto start = reverse ? m_session->durationFrames() - 1 : 0;
+            m_session->seek(start, false);
+            QTRY_COMPARE_WITH_TIMEOUT(m_session->renderedFrame(),
+                                      start, 5000);
+            ViewerPaintProbe probe(m_window->viewer(), m_session.get());
+            command(reverse ? "backward" : "forward")->trigger();
+            QTest::qWait(750);
+            command("pause")->trigger();
+            int changes = 0;
+            auto previous = start;
+            for (const auto &sample : probe.samples) {
+                if (sample.frame == previous)
+                    continue;
+                QVERIFY(reverse ? sample.frame < previous : sample.frame > previous);
+                previous = sample.frame;
+                ++changes;
+            }
+            qInfo() << "Grid" << (reverse ? "reverse" : "forward") << changes << "frames painted";
+            QVERIFY2(changes >= 2, "Grid did not repaint advancing frames during playback");
+        }
     }
     void annotationRendererPreservesPrecisionAndPressure() {
         Project project;
@@ -802,6 +930,56 @@ class UiTests final : public QObject {
         }
         server.stop();
     }
+    void directionalPlaybackButtons() {
+        auto bar = m_window->findChild<QToolBar *>("playbackControls");
+        QVERIFY(bar);
+        const auto actions = bar->actions();
+        const auto previous = actions.indexOf(command("stepBack"));
+        QVERIFY(previous >= 0 && actions.indexOf(command("stepForward")) == previous + 3);
+        auto backward = qobject_cast<QToolButton *>(bar->widgetForAction(actions[previous + 1]));
+        auto forward = qobject_cast<QToolButton *>(bar->widgetForAction(actions[previous + 2]));
+        QVERIFY(backward && forward && backward->isVisible() && forward->isVisible());
+        auto iconsAre = [&](const char *left, const char *right) {
+            return backward->icon().pixmap(18).toImage() == uiIcon(left).pixmap(18).toImage() &&
+                   forward->icon().pixmap(18).toImage() == uiIcon(right).pixmap(18).toImage();
+        };
+
+        m_session->setAudioEnabled(false);
+        m_session->seek(12, false);
+        m_session->setPlaybackRate(.5);
+        QVERIFY(iconsAre("reverse", "play"));
+        QTest::mouseClick(backward, Qt::LeftButton);
+        QCOMPARE(m_session->playbackRate(), -.5);
+        QVERIFY(iconsAre("pause", "play"));
+        QTRY_VERIFY_WITH_TIMEOUT(m_session->currentFrame() < 12, 1500);
+        QTest::mouseClick(backward, Qt::LeftButton);
+        QVERIFY(!m_session->playing());
+        QVERIFY(iconsAre("reverse", "play"));
+
+        const auto pausedFrame = m_session->currentFrame();
+        QTest::mouseClick(forward, Qt::LeftButton);
+        QCOMPARE(m_session->playbackRate(), .5);
+        QVERIFY(iconsAre("reverse", "pause"));
+        QTRY_VERIFY_WITH_TIMEOUT(m_session->currentFrame() > pausedFrame, 1500);
+        QTest::mouseClick(backward, Qt::LeftButton);
+        QVERIFY(m_session->playing());
+        QCOMPARE(m_session->playbackRate(), -.5);
+        QVERIFY(iconsAre("pause", "play"));
+        QTest::mouseClick(forward, Qt::LeftButton);
+        QVERIFY(m_session->playing());
+        QCOMPARE(m_session->playbackRate(), .5);
+        QTest::mouseClick(forward, Qt::LeftButton);
+        QVERIFY(!m_session->playing());
+        QVERIFY(iconsAre("reverse", "play"));
+
+        m_session->setLoopMode(LoopMode::PingPong);
+        m_session->seek(m_session->durationFrames() - 1, false);
+        command("forward")->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(m_session->playbackRate() < 0, 1500);
+        QVERIFY(iconsAre("pause", "play"));
+        QTest::mouseClick(backward, Qt::LeftButton);
+        QVERIFY(!m_session->playing());
+    }
     void keyboardAndBookmarks() {
         auto viewer = m_window->viewer();
         viewer->setFocus();
@@ -936,7 +1114,7 @@ class UiTests final : public QObject {
         QVERIFY(table);
         QCOMPARE(table->rowCount(), 1);
         QCOMPARE(table->item(0, 0)->background().color(), note.color);
-        QCOMPARE(table->item(0, 0)->text(), QString("4"));
+        QCOMPARE(table->item(0, 0)->text(), QString("3"));
     }
     void panZoomAndReset() {
         auto viewer = m_window->viewer();
@@ -1410,7 +1588,12 @@ class UiTests final : public QObject {
     void displayNumberingUsesOwnerOffset() {
         auto spin = m_window->findChild<QSpinBox *>("currentFrame");
         QVERIFY(spin);
+        QCOMPARE(spin->minimum(), 0);
+        QCOMPARE(spin->value(), 0);
+        m_session->syncFrame(1);
         QCOMPARE(spin->value(), 1);
+        spin->setValue(0);
+        QCOMPARE(m_session->currentFrame(), 0);
         auto id = m_session->activeOwnerId();
         m_session->mutateProject("Set frame numbering", [=](Project &p) {
             for (auto &t : p.timelines)
@@ -1424,6 +1607,22 @@ class UiTests final : public QObject {
         QCOMPARE(m_session->currentFrame(), 4);
         QCOMPARE(displayFrameNumber(m_session->project(), id, 4), 1005);
     }
+    void migrateFirstDisplayedFrame_data() {
+        QTest::addColumn<int>("saved");
+        QTest::addColumn<int>("expected");
+        QTest::newRow("old default") << 1 << 0;
+        QTest::newRow("custom start") << 1001 << 1001;
+    }
+    void migrateFirstDisplayedFrame() {
+        QFETCH(int, saved);
+        QFETCH(int, expected);
+        QSettings().setValue("project/displayOffset", saved);
+        m_window.reset();
+        m_session = std::make_unique<ReviewSession>();
+        m_window = std::make_unique<MainWindow>(m_session.get());
+        QCOMPARE(QSettings().value("project/firstDisplayedFrame").toInt(), expected);
+        QCOMPARE(displayFrameNumber(m_session->project(), {}, 0), qint64(expected));
+    }
     void preferencesApplyToActualControls() {
         bool processed = false;
         QTimer::singleShot(0, m_window.get(), [&] {
@@ -1435,7 +1634,7 @@ class UiTests final : public QObject {
             auto reverse = dialog->findChild<QCheckBox *>("audio/reverse"),
                  undo = dialog->findChild<QCheckBox *>("project/undo"),
                  pan = dialog->findChild<QCheckBox *>("viewer/panZoom");
-            auto offset = dialog->findChild<QSpinBox *>("project/displayOffset");
+            auto offset = dialog->findChild<QSpinBox *>("project/firstDisplayedFrame");
             if (reverse && undo && pan && offset) {
                 reverse->setChecked(false);
                 undo->setChecked(false);
@@ -1543,6 +1742,246 @@ class UiTests final : public QObject {
         QVERIFY(QFileInfo::exists(QDir(directory).filePath("frame_000002.png")));
         QVERIFY(unrelated.open(QIODevice::ReadOnly));
         QCOMPARE(unrelated.readAll(), QByteArray("independent fixture"));
+    }
+    void sixtyFpsPlaybackPaintsFrames_data() {
+        QTest::addColumn<bool>("grid");
+        QTest::newRow("single") << false;
+        QTest::newRow("grid") << true;
+    }
+    void sixtyFpsPlaybackPaintsFrames() {
+        QFETCH(bool, grid);
+        QString path = qEnvironmentVariable("OPENFRAME_PLAYBACK_FIXTURE");
+        if (path.isEmpty())
+            path = QFINDTESTDATA("../../test-results/fixtures/long60-gop1800-aac.mp4");
+        path = QFileInfo(path).canonicalFilePath();
+        QVERIFY(!path.isEmpty());
+        m_session->newProject();
+        m_session->setAudioEnabled(qEnvironmentVariableIntValue("OPENFRAME_PLAYBACK_AUDIO") == 1);
+        m_session->importMedia({path});
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->project().sources.size(), 1, 15000);
+        const auto source = m_session->project().sources.first();
+        QCOMPARE(source.info.fps, (Rational{60, 1}));
+        m_session->assignViewer(0, source.id, true);
+        if (grid) {
+            auto viewer = m_session->project().viewer;
+            viewer.mode = ViewerMode::Grid;
+            m_session->setViewerSettings(viewer);
+        }
+        auto fps = m_window->findChild<QComboBox *>("timelineFps");
+        QVERIFY(fps);
+        fps->setCurrentText("60 fps");
+        emit fps->activated(fps->currentIndex());
+        QCOMPARE(viewerFrameClock(m_session->project()).fps, (Rational{60, 1}));
+        ViewerPaintProbe probe(m_window->viewer(), m_session.get());
+        int requestedFrames = 0, readyFrames = 0;
+        connect(m_session.get(), &ReviewSession::frameChanged, &probe, [&] { ++requestedFrames; });
+        connect(m_session.get(), &ReviewSession::imageReady, &probe, [&] { ++readyFrames; });
+        m_session->play();
+        QTRY_VERIFY_WITH_TIMEOUT(m_session->currentFrame() >= 12, 5000);
+        const auto start = probe.clock.nsecsElapsed();
+        QEventLoop playback;
+        QTimer::singleShot(2000, Qt::PreciseTimer, &playback, &QEventLoop::quit);
+        playback.exec();
+        m_session->pause();
+        QSet<qint64> painted;
+        for (const auto &sample : probe.samples)
+            if (sample.paintedNs >= start && sample.paintedNs < start + 2000000000LL)
+                painted.insert(sample.frame);
+        qInfo() << source.info.width << "x" << source.info.height << "source, distinct Viewer frames/s:"
+                << painted.size() / 2.0 << "requested/ready/paints" << requestedFrames << readyFrames
+                << probe.paintEvents;
+        QVERIFY2(painted.size() >= 108, "Viewer presented fewer than 90% of the 120 expected frames");
+    }
+    void assigned60FpsClipFollowsTimelineClock() {
+        m_session->newProject();
+        QStringList paths;
+        const QList<QColor> colors{Qt::red, Qt::green, Qt::blue, Qt::yellow};
+        for (int i = 0; i < colors.size(); ++i) {
+            QImage image(160, 90, QImage::Format_RGB32);
+            image.fill(colors[i]);
+            const auto path = m_temp.filePath(QString("clock-%1.bmp").arg(i));
+            QVERIFY(image.save(path));
+            paths.append(path);
+        }
+        QStringList frames;
+        for (int i = 0; i < 471; ++i)
+            frames.append(paths[i % colors.size()]);
+        auto capture = emptyProject();
+        capture.timelines.first().fps = {60, 1};
+        capture.sources = {probeImageSequence(frames, {60, 1})};
+        capture.viewer.assignments = {capture.sources.first().id};
+        ExportSettings movie;
+        movie.path = m_temp.filePath("sixty-fps.mp4");
+        movie.size = {160, 90};
+        movie.viewerComposition = false;
+        movie.includeAudio = false;
+        QCOMPARE(exportProject(capture, movie, {}, {}), movie.path);
+        m_session->importMedia({movie.path});
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->project().sources.size(), 1, 5000);
+        const auto source = m_session->project().sources.first();
+        const auto id = source.id;
+        QCOMPARE(source.info.frameCount(), 471);
+        QCOMPARE(source.info.fps, (Rational{60, 1}));
+        m_session->assignViewer(0, id, true);
+        auto settings = m_session->project().viewer;
+        settings.outputSize = {640, 360};
+        settings.showOverlay = true;
+        m_session->setViewerSettings(settings);
+        auto combo = m_window->findChild<QComboBox *>("timelineFps");
+        QVERIFY(combo);
+        auto choose = [combo](const QString &text) {
+            const auto index = combo->findText(text);
+            QVERIFY(index >= 0);
+            combo->showPopup();
+            combo->view()->setCurrentIndex(combo->model()->index(index, 0));
+            QTest::keyClick(combo->view(), Qt::Key_Return);
+        };
+        choose("60 fps");
+        QCOMPARE(m_session->durationFrames(), 471);
+        m_session->seek(234, false);
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->renderedFrame(), 234, 5000);
+        const auto originalHud = m_session->displayImage().copy(0, 325, 620, 35);
+
+        choose("30 fps");
+        QCOMPARE(m_session->durationFrames(), 236);
+        QCOMPARE(m_session->currentFrame(), 117);
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->renderedFrame(), 117, 5000);
+        const auto actual = m_session->displayImage();
+        auto status = m_window->findChild<QLabel *>("statusDuration");
+        QVERIFY(status && status->text().contains("236 frames") && status->text().contains("30 fps"));
+        MediaEngine engine;
+        auto colorAt = [&](qint64 frame) { return engine.frame(source, frame).pixelColor(80, 45); };
+        QVERIFY(colorAt(234) != colorAt(117));
+        QCOMPARE(actual.pixelColor(320, 180), colorAt(234));
+        auto reference = m_session->project();
+        reference.viewer.assignments.clear();
+        QCOMPARE(actual, FrameComposer::compose(reference, 117, engine));
+        QVERIFY(actual.copy(0, 325, 620, 35) != originalHud);
+        m_session->syncFrame(118);
+        QTRY_COMPARE_WITH_TIMEOUT(m_session->renderedFrame(), 118, 5000);
+        QColor expectedNext;
+        QVERIFY_THROWS_NO_EXCEPTION(expectedNext = colorAt(236));
+        QCOMPARE(m_session->displayImage().pixelColor(320, 180), expectedNext);
+        movie.path = m_temp.filePath("selected-frames");
+        movie.kind = ExportKind::ImageSequence;
+        movie.imageFormat = "bmp";
+        movie.firstFrame = 117;
+        movie.lastFrame = 118;
+        QString firstImage;
+        QVERIFY_THROWS_NO_EXCEPTION(firstImage = exportProject(m_session->project(), movie, {}, {}));
+        QCOMPARE(QImage(firstImage).pixelColor(80, 45), colorAt(234));
+
+        auto grid = m_session->project();
+        grid.sources.append(probeImageSequence(frames, {24, 1}));
+        grid.viewer.mode = ViewerMode::Grid;
+        grid.viewer.showOverlay = false;
+        grid.viewer.assignments = {id, grid.sources.last().id};
+        const auto panes = FrameComposer::compose(grid, 117, engine);
+        QCOMPARE(panes.pixelColor(160, 90), colorAt(234));
+        QCOMPARE(panes.pixelColor(480, 90), colors[93 % 4]);
+        QCOMPARE(panes.pixelColor(160, 270), colorAt(234));
+        QCOMPARE(panes.pixelColor(480, 270), colorAt(234));
+
+        m_session->setAudioEnabled(false);
+        for (int direction : {1, -1}) {
+            m_session->seek(117, false);
+            m_session->setPlaybackRate(direction);
+            QElapsedTimer elapsed;
+            QObject observer;
+            qint64 frameChangedMs = 0;
+            connect(m_session.get(), &ReviewSession::frameChanged, &observer,
+                    [&] { frameChangedMs = elapsed.elapsed(); });
+            elapsed.start();
+            m_session->play();
+            QTRY_VERIFY_WITH_TIMEOUT(std::abs(m_session->currentFrame() - 117) >= 8, 2000);
+            m_session->pause();
+            const auto expected = direction * frameChangedMs * 30.0 / 1000;
+            QVERIFY(std::abs(m_session->currentFrame() - 117 - expected) <= 2.0);
+        }
+    }
+    void timelineFpsComboChangesProjectAndExport_data() {
+        QTest::addColumn<bool>("viewingSource");
+        QTest::newRow("source-in-viewer") << true;
+        QTest::newRow("timeline-in-viewer") << false;
+    }
+    void timelineFpsComboChangesProjectAndExport() {
+        QFETCH(bool, viewingSource);
+        auto bar = m_window->findChild<QToolBar *>("playbackControls");
+        QVERIFY(bar);
+        QCOMPARE(m_window->toolBarArea(bar), Qt::BottomToolBarArea);
+        auto combo = bar->findChild<QComboBox *>("timelineFps");
+        QVERIFY(combo && combo->isVisible());
+        QCOMPARE(combo->currentText(), QString("24 fps"));
+        const auto active = m_session->project().activeTimelineId;
+        const auto source = m_session->project().sources.first().id;
+        const auto second = m_session->addTimeline("Other cut");
+        m_session->appendSource(source, second);
+        const auto timeline = viewingSource ? active : second;
+        const auto other = viewingSource ? second : active;
+        m_session->assignViewer(0, viewingSource ? source : timeline);
+        const Rational ntsc{30000, 1001};
+        auto selectRate = [combo](const QString &text) {
+            const auto index = combo->findText(text);
+            QVERIFY(index >= 0);
+            combo->showPopup();
+            combo->view()->setCurrentIndex(combo->model()->index(index, 0));
+            QTest::keyClick(combo->view(), Qt::Key_Return);
+        };
+        selectRate("29.97 fps");
+        QCOMPARE(m_session->project().fps, ntsc);
+        QCOMPARE(m_session->project().timeline(timeline)->fps, ntsc);
+        QCOMPARE(m_session->project().durationFrames(timeline), 30);
+        QCOMPARE(m_session->project().timeline(other)->fps, (Rational{24, 1}));
+        QCOMPARE(m_session->project().source(source)->info.fps, (Rational{24, 1}));
+        m_session->undoStack()->undo();
+        QCOMPARE(combo->currentText(), QString("24 fps"));
+        m_session->undoStack()->redo();
+        QCOMPARE(combo->currentText(), QString("29.97 fps"));
+        const QString base = QString::fromLatin1(QTest::currentDataTag());
+        const auto path = m_temp.filePath(base + ".oframe");
+        QVERIFY(m_session->saveProject(path));
+        m_session->newProject();
+        QCOMPARE(combo->currentText(), QString("24 fps"));
+        QVERIFY(m_session->openProject(path));
+        QCOMPARE(combo->currentText(), QString("29.97 fps"));
+        QCOMPARE(m_session->project().timeline(timeline)->fps, ntsc);
+
+        QSettings preferences;
+        preferences.setValue("export/videoCodec", "mpeg4");
+        preferences.setValue("export/width", 160);
+        preferences.setValue("export/height", 90);
+        preferences.setValue("export/includeAudio", false);
+        const auto target = m_temp.filePath(base + ".mp4");
+        bool matched = false;
+        QTimer::singleShot(0, m_window.get(), [&] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto numerator = dialog->findChild<QSpinBox *>("exportFpsNumerator");
+            auto denominator = dialog->findChild<QSpinBox *>("exportFpsDenominator");
+            auto output = dialog->findChild<QLineEdit *>("exportPath");
+            matched = output && numerator && denominator &&
+                      numerator->value() == ntsc.num && denominator->value() == ntsc.den;
+            if (matched) {
+                output->setText(target);
+                dialog->accept();
+            } else
+                dialog->reject();
+        });
+        QSignalSpy finished(m_session.get(), &ReviewSession::exportFinished);
+        command("export")->trigger();
+        QVERIFY(matched);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY2(finished.first()[0].toBool(), qPrintable(finished.first()[1].toString()));
+        const auto media = probeMedia(target).info;
+        QCOMPARE(media.fps, ntsc);
+        QCOMPARE(media.frameCount(), 30);
+
+        m_session->setRange(20, 23);
+        selectRate("12 fps");
+        QCOMPARE(m_session->durationFrames(), 12);
+        QCOMPARE(m_session->project().rangeIn, 11);
+        QCOMPARE(m_session->project().rangeOut, 11);
     }
     void exportUsesRequestedRationalFrameRate() {
         QSettings preferences;
@@ -1660,7 +2099,7 @@ class UiTests final : public QObject {
         m_session->seek(3, false);
         QVERIFY(label->text().isEmpty());
         m_window->statusBar()->clearMessage();
-        QCOMPARE(label->text(), QString("Frame 4"));
+        QCOMPARE(label->text(), QString("Frame 3"));
     }
     void fileDialogRoutingAndPathPolicy() {
         using namespace fileDialogDetail;

@@ -98,10 +98,25 @@ def _read_endpoint(path):
     return endpoint
 
 
+def endpoint_process_exited(path):
+    """A crashed Windows player can leave its endpoint file in the discovery directory."""
+    if os.name != "nt":
+        return False
+    import _winapi
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, _read_endpoint(path)["pid"])
+    except OSError as error:
+        return error.winerror == 87  # ERROR_INVALID_PARAMETER: no such PID.
+    try:
+        return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 def viewer_layout_params(layout):
     if layout in ("horizontal", "vertical"):
         return {"mode": "split", "splitVertical": layout == "horizontal"}
-    if layout in ("single", "single_b", "active"):
+    if layout in ("single", "single_b", "single_c", "single_d", "active", "grid"):
         return {"mode": layout, "splitVertical": False}
     raise ValueError("Unknown viewer layout")
 
@@ -306,6 +321,8 @@ class Client:
                     raise InstanceSelectionRequired("The instance changed during discovery. Select it again.")
                 self.endpoint_path = chosen_path
                 return status
+            if isinstance(last_error, OSError) and last_error.errno in (errno.ECONNREFUSED, 10061):
+                raise EndpointUnavailable("Selected instance is offline") from last_error
             raise OpenFrameError("OpenFrame is unavailable: {}".format(last_error))
 
     def close(self):

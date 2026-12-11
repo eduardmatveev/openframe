@@ -305,15 +305,53 @@ class WindowSettingsTests(unittest.TestCase):
     def test_round_trip_all_settings_and_ignore_session_secrets(self):
         values = dict(ui._DEFAULTS, viewer="B", format="bmp", width=1280, height=720, quality=47,
                       percent=60, padding=8, ornaments=True, offscreen=False, include_audio=False,
-                      timecode=False, direction="bidirectional", offset=-1.5, multiplier=-2.25,
-                      from_range=True, timeout=2.5, display_offset=-20, tab="Sync", advanced=True,
-                      geometry=[-480, 100, 480, 360], audio={"scene": "scene", "node": "sound", "uuid": "node-id"})
+                      timecode=False, offset=-1.5, multiplier=-2.25,
+                      from_range=True, timeout=2.5, display_offset=-20, tab="Sync", advanced=True, temp_directory="D:/captures",
+                      audio={"scene": "scene", "node": "sound", "uuid": "node-id"})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "window.json"
             ui.save_settings(path, dict(values, token="private-test-value", endpoint="session-path"))
             self.assertEqual(ui.load_settings(path), values)
             self.assertNotIn("token", json.loads(path.read_text(encoding="utf-8")))
             self.assertNotIn("endpoint", json.loads(path.read_text(encoding="utf-8")))
+
+    def test_silent_playblast_clears_missing_sound_and_reports_confirmed_path(self):
+        window = ui.Window.__new__(ui.Window)
+        window._closed = False
+        window.values = dict(ui._DEFAULTS, viewer="D", include_audio=False,
+                             audio={"scene": "old", "node": "missing", "uuid": "old-id"})
+        window.action_status = mock.Mock(_message=ui._MISSING_AUDIO)
+        window.controls = {"include_audio": mock.Mock()}
+        window.audio_status, window.audio_source = mock.Mock(), mock.Mock()
+        window._message, window._feedback = mock.Mock(), mock.Mock()
+        window.update_audio_status()
+        window.action_status.hide.assert_called_once()
+        window.perform = lambda action: action()
+        window.refresh_audio_sources = mock.Mock()
+        window.selected_sound_node = mock.Mock(side_effect=AssertionError("Silent capture queried audio"))
+        window.adapter = mock.Mock()
+        path = os.path.abspath("new-take.avi")
+        window.adapter.capture.return_value = CaptureResult("movie", (path,), 0, 23, 24, 1)
+        window.playblast()
+        args = window.adapter.capture.call_args.kwargs
+        self.assertEqual(args["viewer"], "D")
+        self.assertIsNone(args["sound_node"])
+        self.assertFalse(args["settings"].include_sound)
+        window._feedback.assert_called_with("Importing · " + path)
+        args["callback"]({"path": path}, None)
+        window._feedback.assert_called_with("Viewer D · " + path)
+
+    def test_legacy_direction_is_ignored_when_restoring_window_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.json"
+            for old in ("off", "maya_to_openframe", "openframe_to_maya"):
+                with self.subTest(direction=old):
+                    path.write_text(json.dumps({"version": 1, "direction": old, "offset": 5}))
+                    settings = ui.load_settings(path)
+                    self.assertEqual(settings["offset"], 5)
+                    self.assertNotIn("direction", settings)
+                    ui.save_settings(path, settings)
+                    self.assertNotIn("direction", json.loads(path.read_text(encoding="utf-8")))
 
     def test_invalid_fields_are_independent_and_unknown_versions_use_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -331,7 +369,7 @@ class WindowSettingsTests(unittest.TestCase):
         window.window = "openFrameMayaAdapterWindow"
         window._closed, window._ready, window._dirty = False, True, True
         window.cmds, window.widgets = mock.Mock(), mock.Mock()
-        window.cmds.window.return_value = False
+        window.cmds.workspaceControl.return_value = False
         window.timer, window.save_timer = mock.Mock(), mock.Mock()
         window.settings_path, window.values = "unused.json", dict(ui._DEFAULTS)
         worker = window.adapter = mock.Mock()
@@ -362,21 +400,20 @@ class WindowSettingsTests(unittest.TestCase):
 
 
 class ViewerLayoutTests(unittest.TestCase):
-    def test_window_and_client_name_layouts_by_pane_arrangement(self):
-        window = ui.Window.__new__(ui.Window)
-        window.adapter = mock.Mock(state={"connected": True})
+    def test_client_names_layouts_by_pane_arrangement(self):
         client = KeyframePro2ClientApi()
         client.client = mock.Mock()
         for layout, mode, vertical_divider in (("horizontal", "split", True),
                                                 ("vertical", "split", False),
                                                 ("single", "single", False),
                                                 ("single_b", "single_b", False),
+                                                ("single_c", "single_c", False),
+                                                ("single_d", "single_d", False),
+                                                ("grid", "grid", False),
                                                 ("active", "active", False)):
             with self.subTest(layout=layout):
-                window.layout(layout)
                 client.set_viewer_layout(layout)
                 expected = {"mode": mode, "splitVertical": vertical_divider}
-                window.adapter.request.assert_called_with("viewer.set", **expected)
                 client.client.call.assert_called_with("viewer.set", **expected)
 
 
@@ -634,6 +671,47 @@ class DeadlineTests(unittest.TestCase):
 
 
 class CaptureBoundaryTests(unittest.TestCase):
+    def test_busy_import_preserves_capture_order_without_polling_the_source_list(self):
+        adapter = Adapter(host=mock.Mock())
+        adapter.host.schedule.side_effect = lambda fn: fn()
+        client = adapter._client = mock.Mock()
+        idle = {"instance": "test", "busy": False, "importTarget": True}
+        sources = [{"id": name, "path": os.path.abspath(name + ".avi")} for name in ("old", "new")]
+        completed = []
+        for source in sources:
+            result = CaptureResult("movie", (source["path"],), 0, 23, 24, 1)
+            adapter._import_capture(result, "B", True, lambda s, e: completed.append((s, e)))
+        for source in sources:
+            client.call.reset_mock()
+            client.call.side_effect = [{"accepted": True, "sourceId": source["id"]}, source, True]
+            adapter._advance_import(idle)
+            for _ in range(240):
+                adapter._advance_import(dict(idle, busy=True))
+            client.call.assert_called_once_with("media.import", paths=[source["path"]],
+                                                target={"pane": 1, "timecodeOffset": 0})
+            adapter._advance_import(idle)
+            self.assertEqual(client.call.call_args_list[-2:], [
+                mock.call("object.get", id=source["id"]), mock.call("window.activate")])
+        self.assertEqual(completed, [(s, None) for s in sources])
+
+    def test_legacy_assignment_failure_is_reported_after_import(self):
+        adapter = Adapter(host=mock.Mock())
+        adapter.host.schedule.side_effect = lambda fn: fn()
+        client = adapter._client = mock.Mock()
+        status = {"instance": "legacy", "busy": False}
+        path = os.path.abspath("unique.avi")
+        source = {"id": "unique", "path": path}
+        result = CaptureResult("movie", (path,), 0, 23, 24, 1)
+        callback = mock.Mock()
+        error = OpenFrameError("Viewer assignment failed", -32010)
+        client.call.side_effect = [{"accepted": True}, [source], error]
+        adapter._import_capture(result, "D", False, callback)
+        adapter._advance_import(status)
+        callback.assert_not_called()
+        adapter._advance_import(status)
+        self.assertEqual(client.call.call_args, mock.call("viewer.assign", pane=3, id="unique", show=True))
+        callback.assert_called_once_with(None, error)
+
     def test_explicit_capture_settings_validate_without_preference_access(self):
         for values in ({"width": True}, {"width": 31}, {"height": 9000}, {"percent": 0},
                        {"quality": 101}, {"padding": 13}, {"off_screen": 1},
@@ -745,6 +823,10 @@ class AdapterTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.server = FakeApi(self.directory.name)
         self.hosts, self.adapters = [], []
+        discovery = mock.patch("openframe_maya.adapter.discover_endpoints",
+                               side_effect=lambda: discover_endpoints(self.directory.name))
+        discovery.start()
+        self.addCleanup(discovery.stop)
 
     def tearDown(self):
         for adapter in self.adapters:
@@ -754,12 +836,15 @@ class AdapterTests(unittest.TestCase):
         self.server.close()
         self.directory.cleanup()
 
-    def create_adapter(self, direction="bidirectional", mapping=None, **options):
+    def create_adapter(self, direction=None, mapping=None, **options):
         host = FakeMaya()
         adapter = Adapter(self.server.path, host=host, poll_interval=0.02, **options)
         self.hosts.append(host)
         self.adapters.append(adapter)
-        adapter.start(direction, mapping)
+        if direction is None:
+            adapter.start(mapping=mapping)
+        else:
+            adapter.start(direction, mapping)
         self.wait(lambda: adapter.state["connected"])
         return adapter, host
 
@@ -945,6 +1030,25 @@ class AdapterTests(unittest.TestCase):
         adapter.receive_range()
         self.assertEqual((host.first, host.last), (1, 25))
 
+    def test_lost_import_reply_resumes_without_a_second_import_or_maya_idle(self):
+        adapter, host = self.create_adapter("off", timeout=.15)
+        target = os.path.join(self.directory.name, "lost-reply.avi")
+        completed = []
+        received = self.server.plan_reply("media.import", delay=.4)
+        adapter.playblast(target, viewer="B", callback=lambda source, error: completed.append((source, error)))
+        self.assertTrue(received.wait(1))
+        # Keep the Maya main thread occupied until the adapter has reconnected and assigned B.
+        deadline = time.monotonic() + 3
+        while 1 not in self.server.assignments and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual(self.server.assignments.get(1), self.server.sources[0]["id"])
+        self.assertEqual(completed, [])
+        self.wait(lambda: completed)
+        self.assertEqual(completed[0][0]["path"], target)
+        self.assertIsNone(completed[0][1])
+        self.assertEqual(sum(method == "media.import" for method, _ in self.server.calls), 1)
+        self.assertGreaterEqual(sum(method == "maya.register" for method, _ in self.server.calls), 2)
+
     def test_playblast_imports_to_b_and_suppresses_temporary_frames(self):
         adapter, host = self.create_adapter("maya_to_openframe")
         host.set_range(1, 24)
@@ -1079,6 +1183,54 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(first))
             self.assertTrue(os.path.isfile(unrelated))
             self.assertFalse(os.path.exists(second))
+
+    def test_custom_temp_cleanup_after_reopen_without_connection(self):
+        first_root = Path(self.directory.name, "first")
+        other_root = Path(self.directory.name, "other")
+        first_root.mkdir()
+        other_root.mkdir()
+        with mock.patch("openframe_maya.adapter.endpoint_directory", return_value=os.path.join(self.directory.name, "api")), \
+                mock.patch("openframe_maya.adapter.discover_endpoints", return_value=[]):
+            adapter, _ = self.create_adapter("off", temp_directory=str(first_root))
+            movie = Path(adapter.playblast())
+            changed = Path(adapter.playblast())
+            changed.write_bytes(b"Changed outside OpenFrame")
+            missing = Path(adapter.playblast())
+            missing.unlink()
+            adapter.temp_directory = str(other_root)
+            sequence = adapter.playblast_sequence()
+            self.assertEqual(movie.parent, first_root)
+            self.assertEqual(Path(sequence.paths[0]).parent.parent, other_root)
+            adapter.stop()
+            reopened = Adapter(host=self.hosts[-1], temp_directory=str(first_root))
+            kept = first_root / "user.avi"
+            kept.touch()
+            outcomes = []
+            reopened.clear_playblasts(confirm=lambda paths, _: paths == [str(movie)],
+                                      callback=lambda result, error: outcomes.append((result, error)))
+            self.wait(lambda: outcomes)
+            self.assertIsNone(outcomes[0][1])
+            self.assertEqual(outcomes[0][0]["removed"], [str(movie)])
+            self.assertTrue(changed.exists() and kept.exists() and Path(sequence.paths[0]).exists())
+
+    def test_clear_recognizes_legacy_playblasts_only_in_the_original_folder(self):
+        host = FakeMaya()
+        self.hosts.append(host)
+        root = Path(self.directory.name, "playblasts")
+        old_session = root / "27eee937-139b-44e3-ad3a-b20dfa67d2bf"
+        old_session.mkdir(parents=True)
+        movie = old_session / "c51d022b5b004f0e93a5ee31342dc966.avi"
+        other = old_session / "user.avi"
+        movie.touch()
+        other.touch()
+        results = []
+        with mock.patch("openframe_maya.adapter.endpoint_directory", return_value=os.path.join(self.directory.name, "api")):
+            Adapter(host=host).clear_playblasts(confirm=lambda paths, _: str(movie) in paths and str(other) not in paths,
+                                                callback=lambda result, error: results.append((result, error)))
+            self.wait(lambda: results)
+        self.assertIsNone(results[0][1])
+        self.assertFalse(movie.exists())
+        self.assertTrue(other.is_file())
 
     def test_long_sequence_capture_imports_one_source_and_preserves_movie_return_type(self):
         adapter, host = self.create_adapter("maya_to_openframe")

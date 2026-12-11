@@ -4,8 +4,16 @@
 #include <QUndoStack>
 #include <memory>
 #include <functional>
+#include <optional>
 
 namespace openframe {
+struct ImportTarget {
+    QString sourceId;
+    int pane = -1;
+    std::optional<qint64> timecodeOffset;
+    bool assignFirstFreePane = false;
+};
+
 class ReviewSession final : public QObject {
     Q_OBJECT
   public:
@@ -13,6 +21,7 @@ class ReviewSession final : public QObject {
     ~ReviewSession() override;
     const Project &project() const;
     qint64 currentFrame() const;
+    qint64 renderedFrame() const;
     bool playing() const;
     double playbackRate() const;
     qint64 durationFrames() const;
@@ -31,10 +40,11 @@ class ReviewSession final : public QObject {
     bool openProject(const QString &path);
     bool saveProject(const QString &path = {});
     bool importProject(const QString &path);
-    void importMedia(const QStringList &paths);
-    void importImageSequence(const QStringList &paths, Rational fps = {0, 0});
+    void importMedia(const QStringList &paths, ImportTarget target = {});
+    void importImageSequence(const QStringList &paths, Rational fps = {0, 0}, ImportTarget target = {});
     void relinkSource(const QString &sourceId, const QString &path);
     void seek(qint64 frame, bool audioScrub = true);
+    void syncFrame(qint64 frame);
     void navigate(qint64 frame, bool audioScrub = true);
     void step(qint64 frames);
     void play();
@@ -49,7 +59,7 @@ class ReviewSession final : public QObject {
     void setSourceAudioOffset(const QString &sourceId, qint64 offsetUs);
     void setRange(qint64 first, qint64 last);
     void setActiveTimeline(const QString &id);
-    void assignViewer(int pane, const QString &sourceOrTimelineId);
+    void assignViewer(int pane, const QString &sourceOrTimelineId, bool show = false);
     void setViewerSettings(const ViewerSettings &settings);
     quint64 beginViewerPreview();
     bool previewComparisonMix(quint64 token, double amount);
@@ -60,7 +70,7 @@ class ReviewSession final : public QObject {
     ViewerSettings displayedViewerSettings() const;
     void mutateProject(const QString &label, const std::function<void(Project &)> &operation);
     QString addTimeline(const QString &name);
-    void appendSource(const QString &sourceId, const QString &timelineId = {});
+    void appendSource(const QString &sourceId, const QString &timelineId = {}, bool assignFirstFreePane = false);
     void removeSource(const QString &sourceId);
     void addBookmark(const QString &name, qint64 first, qint64 last = -1);
     void addNote(const QString &text, const QString &author = {});
@@ -117,6 +127,7 @@ class ReviewSession final : public QObject {
     friend class ReviewSessionTestAccess;
     struct Impl;
     std::unique_ptr<Impl> d;
+    void addImportedSource(MediaSource source, const ImportTarget &target);
     void applyProject(const Project &project);
     void requestFrame(bool scrub = false);
     void tick();

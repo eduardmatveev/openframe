@@ -8,10 +8,10 @@ from .capture import CaptureResult, CaptureSettings, TimelineSound
 
 __all__ = ["Client", "OpenFrameError", "discover_endpoints", "Adapter", "MayaHost", "SyncMapping",
            "CaptureResult", "CaptureSettings", "TimelineSound", "show"]
-__version__ = "0.1.0"
+__version__ = "0.1.5"
 
 
 def show():
-    """Open the Maya integration window. Sync remains disabled until requested."""
+    """Open the Maya integration window. Click Connect to synchronize both timelines."""
     from .ui import show as show_window
     return show_window()

@@ -15,7 +15,7 @@ import openframe_maya
 window = openframe_maya.show()
 ```
 
-Окно содержит выбор endpoint, API timeout, Connect/Disconnect, направление синхронизации, Offset/Multiplier/From Range Start, перенос диапазона, display timecode offset, переключение viewer layout, Swap A/B и playblast в A/B/проект. Подключение по умолчанию имеет направление Off. Не устанавливаются shelves, startup scripts, commandPort или глобальные настройки Maya. Пути к endpoint можно получить из окна Maya Tools приложения OpenFrame.
+Панель **OpenFrame · Maya** впервые открывается у правого края Maya. Её вкладку можно перетащить к другому краю или вынести в отдельное окно. **Connect** включает двустороннюю синхронизацию. На вкладке **Sync** доступны Offset, Multiplier, From range start, перенос диапазона и изменение отображаемого номера первого кадра. На вкладке **Playblast** можно выбрать A, B, C, D или импорт только в проект. Раскладка просмотра выбирается в OpenFrame через **Video → Layout**.
 
 Программный вариант:
 

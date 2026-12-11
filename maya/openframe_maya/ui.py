@@ -4,15 +4,15 @@ import os
 import tempfile
 
 from .adapter import Adapter, MayaHost, SyncMapping
-from .capture import CaptureSettings
-from .client import MAX_TIMEOUT, MIN_TIMEOUT, discover_endpoints, viewer_layout_params
+from .capture import CaptureSettings, VIEWER_PANES
+from .client import MAX_TIMEOUT, MIN_TIMEOUT, discover_endpoints
 from .paths import local_path
 
 _WINDOW_NAME = "openFrameMayaAdapterWindow"
 _controller = globals().get("_controller")  # Keep the live controller across importlib.reload().
 _CAPTURE = CaptureSettings()
-_CHOICES = {"viewer": ("A", "B", "None"), "format": ("avi", "webm", "png", "jpg", "bmp", "tif"),
-            "direction": ("off", "maya_to_openframe", "openframe_to_maya", "bidirectional"),
+_MISSING_AUDIO = "Selected audio source is missing in this scene. Choose a source or disable audio."
+_CHOICES = {"viewer": VIEWER_PANES + ("None",), "format": ("avi", "webm", "png", "jpg", "bmp", "tif"),
             "tab": ("Playblast", "Sync")}
 _LIMITS = {"width": (4, 8192), "height": (4, 8192), "quality": (0, 100), "percent": (10, 100),
            "padding": (1, 12), "offset": (-1e9, 1e9), "multiplier": (-1000., 1000.),
@@ -20,10 +20,10 @@ _LIMITS = {"width": (4, 8192), "height": (4, 8192), "quality": (0, 100), "percen
 _DEFAULTS = {"viewer": "A", "format": "avi", "width": _CAPTURE.width, "height": _CAPTURE.height,
              "quality": _CAPTURE.quality, "percent": _CAPTURE.percent, "padding": _CAPTURE.padding,
              "ornaments": _CAPTURE.show_ornaments, "offscreen": _CAPTURE.off_screen,
-             "include_audio": _CAPTURE.include_sound, "timecode": True, "direction": "off",
-             "offset": 0., "multiplier": 1., "from_range": False, "timeout": .75, "display_offset": 1,
-             "tab": "Playblast", "advanced": False, "geometry": None, "audio": None}
-_SYNC_KEYS = {"direction": "direction", "offset": "offset", "multiplier": "multiplier",
+             "include_audio": _CAPTURE.include_sound, "timecode": True,
+             "offset": 0., "multiplier": 1., "from_range": False, "timeout": .75, "display_offset": 0,
+             "tab": "Playblast", "advanced": False, "audio": None, "temp_directory": ""}
+_SYNC_KEYS = {"offset": "offset", "multiplier": "multiplier",
               "fromRangeStart": "from_range", "timeoutSeconds": "timeout"}
 _AUTO_TIP = ("Automatic connects to the only instance that answers an authenticated status request. "
              "A previous connection is preferred if it still responds. Otherwise, if several respond, choose one. "
@@ -31,6 +31,8 @@ _AUTO_TIP = ("Automatic connects to the only instance that answers an authentica
 
 
 def _valid_setting(key, value):
+    if key == "temp_directory":
+        return isinstance(value, str) and len(value) <= 32000 and "\0" not in value
     if key in _CHOICES:
         return value in _CHOICES[key]
     if key in _LIMITS:
@@ -38,9 +40,6 @@ def _valid_setting(key, value):
         numeric = type(value) in (int, float) if type(_DEFAULTS[key]) is float else type(value) is int
         return (numeric and low <= value <= high and (key != "multiplier" or value != 0)
                 and (key not in ("width", "height") or value % 4 == 0))
-    if key == "geometry":
-        return (isinstance(value, list) and len(value) == 4 and all(type(v) is int for v in value)
-                and all(abs(v) <= 100000 for v in value[:2]) and all(0 < v <= 32768 for v in value[2:]))
     if key == "audio":
         return (isinstance(value, dict) and set(value) == {"scene", "node", "uuid"}
                 and all(isinstance(v, str) and len(v) <= 4096 and "\0" not in v for v in value.values())
@@ -91,14 +90,13 @@ class Window:
         import maya.cmds as cmds
         from maya import OpenMayaUI
         try:
-            from PySide6 import QtCore, QtGui, QtWidgets
+            from PySide6 import QtCore, QtWidgets
             import shiboken6 as shiboken
         except ImportError:
-            from PySide2 import QtCore, QtGui, QtWidgets
+            from PySide2 import QtCore, QtWidgets
             import shiboken2 as shiboken
 
         self.cmds, self.widgets, self.qt = cmds, QtWidgets, QtCore.Qt
-        self._point = QtCore.QPoint
         self.host = MayaHost()
         self.adapter = None
         self._closed = self._ready = self._dirty = False
@@ -107,8 +105,8 @@ class Window:
         self.controls = {}
         self.settings_path = os.path.join(cmds.internalVar(userPrefDir=True), "openframe-maya-window.json")
         self.values = load_settings(self.settings_path)
-        self.window = cmds.window(_WINDOW_NAME, title="OpenFrame · Maya", widthHeight=(480, 460), sizeable=True)
-        form = cmds.formLayout()
+        self.window = _WINDOW_NAME
+        form = cmds.formLayout(parent=self.window)
         parent = OpenMayaUI.MQtUtil.getCurrentParent()
         self.body = QtWidgets.QWidget(shiboken.wrapInstance(int(parent), QtWidgets.QWidget))
         self.body.setObjectName("openFrameControls")
@@ -120,17 +118,9 @@ class Window:
                 kind = event.type()
                 if kind == QtCore.QEvent.Resize and hasattr(widget, "_message"):
                     self._elide(widget)
-                if (self._ready and not self._closed and kind in (QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.Close)
-                        and (widget is self.body or widget is self.shell)):
-                    if kind != QtCore.QEvent.Close:
-                        self._remember_geometry()
-                    elif kind == QtCore.QEvent.Close:
-                        self._remember_geometry()
-                        self.flush()
                 return False
 
         self.events = WindowEvents(self.body)
-        self.body.installEventFilter(self.events)
         self.save_timer = QtCore.QTimer()
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(300)
@@ -143,20 +133,10 @@ class Window:
         self.find_endpoint()
         self.refresh_audio_sources()
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.close)
-        cmds.showWindow(self.window)
-        icon_path = os.path.join(os.path.dirname(__file__), "icons", "openframe-maya.png")
-        self.shell.setWindowIcon(QtGui.QIcon(icon_path))
         cmds.scriptJob(uiDeleted=[self.window, self.close], runOnce=True)
         self.body.destroyed.connect(self.close)
-        self.shell.installEventFilter(self.events)
-        self._restore_geometry()
         self._ready = True
         self.timer.start()
-
-    @property
-    def shell(self):
-        # Maya can replace its native window while showing the form.
-        return self.body.window()
 
     def _notice(self):
         label = self.widgets.QLabel()
@@ -300,7 +280,6 @@ class Window:
         sync = self._tab("Sync")
         form = self._form()
         sync.addLayout(form)
-        form.addRow("Sync direction", self._choice("direction", ("Off", "Maya → OpenFrame", "OpenFrame → Maya", "Bidirectional")))
         form.addRow("Offset", self._spin("offset"))
         form.addRow("Multiplier", self._spin("multiplier"))
         relative = self._check("from_range", "From range start")
@@ -313,13 +292,6 @@ class Window:
         form.addRow("Display offset", self._spin("display_offset"))
         sync.addLayout(self._row(self._button("Apply display offset", lambda: self.timecode(True)),
                                  self._button("Disable override", lambda: self.timecode(False))))
-        sync.addWidget(W.QLabel("Viewer layout"))
-        sync.addLayout(self._row(self._button("Single A", lambda: self.layout("single")),
-                                 self._button("Single B", lambda: self.layout("single_b")),
-                                 self._button("Active", lambda: self.layout("active"))))
-        sync.addLayout(self._row(self._button("Horizontal", lambda: self.layout("horizontal")),
-                                 self._button("Vertical", lambda: self.layout("vertical")),
-                                 self._button("Swap A/B", self.swap)))
         self.tabs.currentChanged.connect(lambda index: self._changed("tab", self.tabs.tabText(index)))
 
         self.action_status = self._notice()
@@ -329,6 +301,11 @@ class Window:
         self.capture_button.setMinimumHeight(32)
         self.capture_button.setEnabled(False)
         layout.addWidget(self.capture_button)
+        self.temp_path = W.QLineEdit()
+        self.temp_path.setPlaceholderText(Adapter.default_temp_directory())
+        self.temp_path.setAccessibleName("Temp folder")
+        self.temp_path.editingFinished.connect(lambda: self.set_temp_directory(self.temp_path.text()))
+        layout.addLayout(self._row(W.QLabel("Temp folder"), self.temp_path, self._button("Browse…", self.browse_temp)))
         self.open_temp_button = self._button("Open Temp Folder", self.open_temp)
         self.clear_temp_button = self._button("Clear Temp Folder", self.clear_temp)
         layout.addLayout(self._row(self.open_temp_button, self.clear_temp_button))
@@ -347,6 +324,7 @@ class Window:
             widget.blockSignals(blocked)
 
     def _restore_controls(self):
+        self.temp_path.setText(self.values["temp_directory"])
         for key in self.controls:
             self._set_control(key, self.values[key])
         self.tabs.setCurrentIndex(_CHOICES["tab"].index(self.values["tab"]))
@@ -357,33 +335,6 @@ class Window:
         self.advanced_panel.setVisible(opened)
         self.advanced.setArrowType(self.qt.DownArrow if opened else self.qt.RightArrow)
         self._changed("advanced", opened)
-
-    def _restore_geometry(self):
-        app = self.widgets.QApplication.instance()
-        parent = self.shell.parentWidget()
-        center = (parent or self.shell).frameGeometry().center()
-        screen = app.screenAt(center) or app.primaryScreen()
-        geometry = self.values["geometry"]
-        width, height = (480, 460) if geometry is None else geometry[2:]
-        if geometry:
-            from_point = self._point(geometry[0] + width // 2, geometry[1] + height // 2)
-            screen = app.screenAt(from_point) or screen
-        available = screen.availableGeometry()
-        frame = self.shell.frameGeometry()
-        extra_w = max(0, frame.width() - self.shell.width())
-        extra_h = max(0, frame.height() - self.shell.height())
-        width = min(max(360, width), max(1, available.width() - extra_w))
-        height = min(max(240, height), max(1, available.height() - extra_h))
-        x, y = geometry[:2] if geometry else (center.x() - width // 2, center.y() - height // 2)
-        self.shell.resize(width, height)
-        self.shell.move(max(available.left(), min(x, available.right() + 1 - width - extra_w)),
-                        max(available.top(), min(y, available.bottom() + 1 - height - extra_h)))
-
-    def _remember_geometry(self):
-        if self.shell.isMinimized() or self.shell.isMaximized():
-            return
-        frame = self.shell.frameGeometry()
-        self._store("geometry", [frame.x(), frame.y(), self.shell.width(), self.shell.height()])
 
     def _store(self, key, value):
         if self._ready and self.values[key] != value:
@@ -423,10 +374,10 @@ class Window:
             self.values = dict(_DEFAULTS)
             self._restore_controls()
             self.refresh_audio_sources()
-            self._restore_geometry()
         finally:
             self._ready = True
         if self.adapter:
+            self.adapter.temp_directory = self.values["temp_directory"]
             self.configure()
         self._dirty = True
         self.flush()
@@ -458,9 +409,9 @@ class Window:
             mapping = self._mapping()
             previous = self.adapter.state.get("instance") if self.adapter else None
             self.disconnect()
-            self.adapter = Adapter(path, host=self.host, timeout=self.values["timeout"],
+            self.adapter = Adapter(path, host=self.host, timeout=self.values["timeout"], temp_directory=self.values["temp_directory"],
                                    pin_instance=True, preferred_instance=previous if path is None else None)
-            self.adapter.start(self.values["direction"], mapping)
+            self.adapter.start(mapping=mapping)
             self.action_status.hide()
             self.refresh()
         except Exception as error:
@@ -469,6 +420,7 @@ class Window:
             self._feedback(str(error))
 
     def disconnect(self):
+        self._last_playblast = None
         if self.adapter:
             self.adapter.stop()
             self.adapter = None
@@ -481,8 +433,7 @@ class Window:
         return SyncMapping(self.values["offset"], self.values["multiplier"], self.values["from_range"])
 
     def configure(self):
-        self.perform(lambda: self.adapter.configure(direction=self.values["direction"], mapping=self._mapping(),
-                                                   timeout=self.values["timeout"]), require_connected=False)
+        self.perform(lambda: self.adapter.configure(mapping=self._mapping(), timeout=self.values["timeout"]), require_connected=False)
 
     def _show_connection(self):
         state = self.adapter.state
@@ -513,7 +464,7 @@ class Window:
     def refresh(self):
         if self._closed:
             return
-        if not self.cmds.window(self.window, exists=True):
+        if not self.cmds.workspaceControl(self.window, exists=True):
             self.close()
             return
         if self.adapter:
@@ -577,7 +528,7 @@ class Window:
         if saved:
             scene = self.cmds.file(query=True, sceneName=True)
             if not self._audio_present(saved, scene, self.cmds.ls(type="audio") or []):
-                raise ValueError("Selected audio source is missing in this scene. Choose a source or disable audio.")
+                raise ValueError(_MISSING_AUDIO)
             return saved["node"]
         return None
 
@@ -602,6 +553,8 @@ class Window:
             except (OSError, RuntimeError, ValueError) as error:
                 text = str(error)
         self._message(self.audio_status, text)
+        if self.action_status._message == _MISSING_AUDIO and text != _MISSING_AUDIO:
+            self.action_status.hide()
 
     def _feedback(self, text):
         self._message(self.action_status, text)
@@ -609,7 +562,7 @@ class Window:
 
     def perform(self, action, require_connected=True):
         try:
-            if not self.adapter or (require_connected and not self.adapter.state["connected"]):
+            if require_connected and (not self.adapter or not self.adapter.state["connected"]):
                 raise RuntimeError("Connect to OpenFrame first.")
             return action()
         except Exception as error:
@@ -620,25 +573,9 @@ class Window:
         self.perform(lambda: self.adapter.request("timecode.set", enabled=enable,
                                                   offset=self.values["display_offset"] if enable else 0))
 
-    def layout(self, mode):
-        self.perform(lambda: self.adapter.request("viewer.set", **viewer_layout_params(mode)))
-
-    def swap(self):
-        def received_a(a, error):
-            if error:
-                self._feedback(str(error))
-                return
-            def received_b(b, error):
-                if error:
-                    self._feedback(str(error))
-                    return
-                self.adapter.request("viewer.assign", pane=0, id=b.get("id", ""))
-                self.adapter.request("viewer.assign", pane=1, id=a.get("id", ""))
-            self.adapter.request("viewer.get", pane=1, callback=received_b)
-        self.perform(lambda: self.adapter.request("viewer.get", pane=0, callback=received_a))
-
     def playblast(self):
         def action():
+            token = self._last_playblast = object()
             self.refresh_audio_sources()
             v = self.values
             image = v["format"] not in ("avi", "webm")
@@ -647,13 +584,45 @@ class Window:
                                       quality=v["quality"], percent=v["percent"], padding=v["padding"],
                                       show_ornaments=v["ornaments"], off_screen=v["offscreen"], include_sound=v["include_audio"])
             node = self.selected_sound_node() if settings.include_sound and not image else None
-            self.adapter.capture(settings=settings, sound_node=node, viewer=v["viewer"], timecode_offset=v["timecode"],
-                                 callback=lambda result, error: self._feedback(str(error) if error else "Playblast imported · " + result["name"]))
+            viewer = v["viewer"]
+            def completed(source, error):
+                if not self._closed and self._last_playblast is token:
+                    destination = "Imported" if viewer == "None" else "Viewer " + viewer
+                    self._feedback(str(error) if error else destination + " · " + source["path"])
+
+            self._feedback("Creating playblast…")
+            capture = self.adapter.capture(settings=settings, sound_node=node, viewer=viewer,
+                                           timecode_offset=v["timecode"], callback=completed)
+            self._feedback("Importing · " + capture.paths[0])
         self.perform(action)
+
+    def set_temp_directory(self, value):
+        try:
+            value = value.strip()
+            if value:
+                if not os.path.isabs(value):
+                    raise ValueError("Enter an absolute local folder path.")
+                value = local_path(value, output=True, directory=True)
+                os.makedirs(value, exist_ok=True)
+            self._store("temp_directory", value)
+            if self.adapter:
+                self.adapter.temp_directory = value
+        except (OSError, ValueError) as error:
+            self._feedback(str(error))
+        self.temp_path.setText(self.values["temp_directory"])
+
+    def browse_temp(self):
+        folder = self.widgets.QFileDialog.getExistingDirectory(
+            self.body, "Choose playblast temp folder", self.values["temp_directory"] or Adapter.default_temp_directory())
+        if folder:
+            self.set_temp_directory(folder)
+
+    def _temp_adapter(self):
+        return self.adapter or Adapter(host=self.host, temp_directory=self.values["temp_directory"])
 
     def open_temp(self, *_):
         def action():
-            path = self.adapter.playblast_directory()
+            path = self._temp_adapter().playblast_directory()
             window = self.cmds.window(title="OpenFrame · Local captures", widthHeight=(560, 280))
             self.cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
             self.cmds.textField(text=path, editable=False)
@@ -662,31 +631,35 @@ class Window:
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         local_path(entry.path, directory=True)
-                        label = entry.name + "/  ·  image sequence directory"
+                        label = entry.name + "/"
                     else:
                         local_path(entry.path)
                         label = "{}  ·  {} bytes".format(entry.name, entry.stat(follow_symlinks=False).st_size)
                     self.cmds.textScrollList(listing, edit=True, append=label)
                 except (OSError, ValueError):
                     continue
-            self.cmds.text(label="Current Maya session only. External file browsers are not launched.", align="left", wordWrap=True)
             self.cmds.showWindow(window)
         self.perform(action, require_connected=False)
 
     def clear_temp(self, *_):
+        adapter = self._temp_adapter()
+        scope = self.values["temp_directory"] or Adapter.default_temp_directory()
         def confirm(paths, preserved):
-            scope = self.adapter.playblast_directory()
+            if self._closed:
+                return False
             names = "\n".join(os.path.relpath(path, scope) for path in paths[:128])
             if len(paths) > 128:
                 names += "\n... and {} additional owned paths in this scope".format(len(paths) - 128)
-            message = "Folder:\n{}\n\nDelete these {} unused files / empty capture directories created by this Maya session?\n\n{}\n\n{} loaded or changed paths will be preserved. Directories containing untracked files are kept.".format(scope, len(paths), names, len(preserved))
+            message = "Delete {} unused OpenFrame capture files / empty directories in {}?\n\n{}\n\n{} loaded or changed paths will be kept.".format(len(paths), scope, names, len(preserved))
             return self.cmds.confirmDialog(title="Clear OpenFrame captures", message=message,
                                            button=["Delete", "Cancel"], defaultButton="Cancel",
                                            cancelButton="Cancel", dismissString="Cancel") == "Delete"
         def completed(result, error):
-            label = str(error) if error else "Cancelled" if result["cancelled"] else "Removed {} unused captures; preserved {} loaded or changed files".format(len(result["removed"]), len(result["preserved"]))
+            if self._closed:
+                return
+            label = str(error) if error else "Cancelled" if result["cancelled"] else "Removed {} · Kept {} loaded or changed paths".format(len(result["removed"]), len(result["preserved"]))
             self._feedback(label)
-        self.perform(lambda: self.adapter.clear_playblasts(confirm=confirm, callback=completed))
+        self.perform(lambda: adapter.clear_playblasts(confirm=confirm, callback=completed), require_connected=False)
 
     def close(self, *_):
         if self._closed:
@@ -703,13 +676,22 @@ class Window:
             self.adapter = None
 
 
+def _restore_workspace():
+    global _controller
+    if _controller is None or _controller._closed:
+        _controller = Window()
+
+
 def show():
     import maya.cmds as cmds
-    global _controller
-    previous_name = _controller.window if _controller else _WINDOW_NAME
-    if _controller:
-        _controller.close()
-    if cmds.window(previous_name, exists=True):
-        cmds.deleteUI(previous_name, window=True)
-    _controller = Window()
+    if cmds.workspaceControl(_WINDOW_NAME, exists=True):
+        cmds.workspaceControl(_WINDOW_NAME, edit=True, restore=True)
+    else:
+        if cmds.window(_WINDOW_NAME, exists=True):  # Upgrade an already-open standalone window.
+            if _controller:
+                _controller.close()
+            cmds.deleteUI(_WINDOW_NAME, window=True)
+        cmds.workspaceControl(_WINDOW_NAME, label="OpenFrame · Maya", dockToMainWindow=("right", True),
+                              initialWidth=480, initialHeight=460, retain=False, loadImmediately=True,
+                              uiScript="from openframe_maya import ui; ui._restore_workspace()")
     return _controller

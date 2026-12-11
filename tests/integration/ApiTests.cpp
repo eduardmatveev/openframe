@@ -345,6 +345,23 @@ int main(int argc, char **argv) {
         check(session.activeOwnerId() == sid && activeViewerPane(session.project().viewer) == 1 &&
                   success(socket, token, "viewer.settings").toObject()["mode"] == "single_b",
               "Single B did not pin the second assignment");
+        for (const int pane : {2, 3}) {
+            const auto mode = pane == 2 ? "single_c" : "single_d";
+            success(socket, token, "viewer.assign", {{"pane", pane}, {"id", sid}, {"show", true}});
+            const auto viewer = success(socket, token, "viewer.settings").toObject();
+            check(session.activeOwnerId() == sid && viewer["mode"].toString() == mode &&
+                      viewer["activePane"].toInt() == pane,
+                  "Opening a hidden capture did not show its pane");
+        }
+        success(socket, token, "viewer.set", {{"mode", "split"}});
+        success(socket, token, "viewer.assign", {{"pane", 2}, {"id", sid}, {"show", true}});
+        check(session.project().viewer.mode == ViewerMode::Grid &&
+                  activeViewerPane(session.project().viewer) == 2,
+              "Opening pane C from a comparison did not reveal it in the grid");
+        success(socket, token, "viewer.assign", {{"pane", 1}, {"id", sid}, {"show", true}});
+        check(session.project().viewer.mode == ViewerMode::Grid &&
+                  activeViewerPane(session.project().viewer) == 1,
+              "Opening a visible pane changed the grid layout");
         success(socket, token, "viewer.set", {{"mode", "active"}});
         check(session.project().viewer.mode == ViewerMode::AB, "Active viewer alias mismatch");
         success(socket, token, "viewer.set",
@@ -402,10 +419,7 @@ int main(int argc, char **argv) {
         hostileFile.close();
         rejected(socket, token, "project.open", {{"path", hostilePath}}, -32010);
         success(socket, token, "maya.register",
-                {{"sessionId", "maya-test-a"},
-                 {"name", "Synthetic Maya A"},
-                 {"pid", 1},
-                 {"direction", "bidirectional"}});
+                {{"sessionId", "maya-test-a"}, {"name", "Synthetic Maya A"}, {"pid", 1}});
         QTcpSocket second;
         connectLocal(second, server.listeningPort());
         success(second, token, "maya.register",
@@ -414,8 +428,9 @@ int main(int argc, char **argv) {
         auto compound =
             success(socket, token, "maya.sync", {{"sessionId", "maya-test-a"}, {"mayaFrame", 4}})
                 .toObject();
-        check(compound["syncFrameApplied"].toBool() && compound["frame"].toInt() == 4,
-              "Compound Maya synchronization failed");
+        check(compound["maya"].toObject()["direction"].toString() == "bidirectional" &&
+                  compound["syncFrameApplied"].toBool() && compound["frame"].toInt() == 4,
+              "Default Maya session did not synchronize bidirectionally");
         check(server.configureMayaSession(
                   "maya-test-a", {{"offset", 2}, {"multiplier", 0.5}, {"fromRangeStart", true}}),
               "Cannot configure compound mapping");
@@ -946,6 +961,49 @@ int main(int argc, char **argv) {
         check(legacyFrameMetadata["pictureType"].toString() == "Unknown" &&
                   legacyFrameMetadata["keyFrame"].isNull(),
               "Legacy metadata invented key-frame information");
+        // A completed playblast and its viewer assignment must appear in the same project change.
+        session.newProject();
+        const auto apiImport = [&](QTcpSocket &client, int index, int pane) {
+            return success(client, token, "media.import",
+                           {{"paths", QJsonArray{images[index]}},
+                            {"target", QJsonObject{{"pane", pane}, {"timecodeOffset", 0}}}})
+                .toObject()["sourceId"].toString();
+        };
+        const auto firstId = apiImport(waveFour, 0, 0);
+        check(until([&] { return !session.busy(); }) && !firstId.isEmpty() &&
+                  session.project().viewer.assignments.value(0) == firstId, "Import to A failed");
+        session.assignViewer(1, firstId, true);
+        bool showedUnassigned = false;
+        auto changed = QObject::connect(&session, &ReviewSession::projectChanged, [&] {
+            const auto &project = session.project();
+            if (project.sources.size() == 2 && project.viewer.assignments.value(1) != project.sources.last().id)
+                showedUnassigned = true;
+        });
+        QTcpSocket captureClient;
+        connectLocal(captureClient, server.listeningPort());
+        const auto newId = apiImport(captureClient, 1, 1);
+        captureClient.abort();
+        check(until([&] { return !session.busy(); }) && !newId.isEmpty(), "Import to B timed out");
+        QObject::disconnect(changed);
+        const auto &project = session.project();
+        check(!showedUnassigned && project.source(newId) && newId != firstId &&
+                  project.viewer.assignments.value(0) == firstId && project.viewer.assignments.value(1) == newId &&
+                  project.source(newId)->timecodeOffsetEnabled && project.source(newId)->timecodeOffset == 0,
+              "Disconnected import displayed the wrong source or timecode in B");
+        session.undoStack()->undo();
+        check(!session.project().source(newId) && session.project().viewer.assignments.value(1) == firstId,
+              "Undo did not restore the prior B together with removing the new source");
+        session.undoStack()->redo();
+        check(session.project().source(newId) && session.project().viewer.assignments.value(1) == newId,
+              "Redo left the imported clip without B");
+        auto targetedSequence = descriptor;
+        targetedSequence["target"] = QJsonObject{{"pane", 3}, {"timecodeOffset", -12}};
+        const auto sequenceId = success(waveFour, token, "media.sequenceDescriptor", targetedSequence)
+                                    .toObject()["sourceId"].toString();
+        check(until([&] { return !session.busy(); }, 15000) && session.project().source(sequenceId) &&
+                  session.project().viewer.assignments.value(3) == sequenceId &&
+                  session.project().source(sequenceId)->timecodeOffset == -12,
+              "Image sequence did not open in D with its capture timecode");
         waveFour.disconnectFromHost();
         QTcpSocket oversized;
         connectLocal(oversized, server.listeningPort());

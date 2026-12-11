@@ -22,6 +22,16 @@ namespace {
 struct Pixel {
     float r, g, b, a;
 };
+template <class Operation> void forImageRows(QSize size, Operation row) {
+    if (qint64(size.width()) * size.height() < 1024 * 1024) {
+        for (int y = 0; y < size.height(); ++y)
+            row(y);
+        return;
+    }
+    QList<int> rows(size.height());
+    std::iota(rows.begin(), rows.end(), 0);
+    QtConcurrent::blockingMap(rows, row);
+}
 QString name(const char *p, const char *fallback = "unknown") {
     return QString::fromLatin1(p ? p : fallback);
 }
@@ -180,6 +190,36 @@ double mobius(double x, double p, double j) {
     // Above the declared peak the SDR target clips explicitly; no hidden peak estimation.
     const double c = (p * (1 - 2 * j) + j * j) / (p - 1);
     return std::min(1.0, ((2 * j + c) * x - j * j) / (x + c));
+}
+bool canDecodeRgba8(const VideoFrame &video, bool allowAlpha = true) {
+    if (!video.native || video.color.componentBits > 8)
+        return false;
+    const auto *desc = av_pix_fmt_desc_get(AVPixelFormat(video.native->format));
+    return desc && (allowAlpha || !(desc->flags & AV_PIX_FMT_FLAG_ALPHA)) &&
+           (!(desc->flags & AV_PIX_FMT_FLAG_RGB) || video.color.range != "tv");
+}
+QImage decodeRgba8(const VideoFrame &video) {
+    const auto *f = video.native.get();
+    QImage bytes(f->width, f->height, QImage::Format_RGBA8888);
+    if (bytes.isNull())
+        throw std::bad_alloc();
+    auto sws =
+        sws_getContext(f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
+                       AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws)
+        throw std::runtime_error("Cannot convert 8-bit source");
+    const auto coeff = sws_getCoefficients(video.color.matrix == "bt2020nc" ? SWS_CS_BT2020
+                                           : video.color.matrix == "bt709"  ? SWS_CS_ITU709
+                                                                            : SWS_CS_ITU601);
+    sws_setColorspaceDetails(sws, coeff, video.color.range == "pc", coeff, 1, 0, 1 << 16,
+                             1 << 16);
+    uint8_t *dst[] = {bytes.bits(), nullptr, nullptr, nullptr};
+    int stride[] = {int(bytes.bytesPerLine()), 0, 0, 0};
+    auto converted = sws_scale(sws, f->data, f->linesize, 0, f->height, dst, stride);
+    sws_freeContext(sws);
+    if (converted != f->height)
+        throw std::runtime_error("Incomplete 8-bit conversion");
+    return bytes;
 }
 } // namespace
 QSize VideoFrame::size() const {
@@ -346,28 +386,8 @@ QImage ColorPipeline::encodedRgba(const VideoFrame &video) {
     }
     const auto f = video.native.get();
     const auto desc = av_pix_fmt_desc_get(AVPixelFormat(f->format));
-    if (desc && video.color.componentBits <= 8 &&
-        (!(desc->flags & AV_PIX_FMT_FLAG_RGB) || video.color.range != "tv")) {
-        QImage bytes(f->width, f->height, QImage::Format_RGBA8888);
-        if (bytes.isNull())
-            throw std::bad_alloc();
-        auto sws =
-            sws_getContext(f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
-                           AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws)
-            throw std::runtime_error("Cannot convert 8-bit source");
-        const auto coeff = sws_getCoefficients(video.color.matrix == "bt2020nc" ? SWS_CS_BT2020
-                                               : video.color.matrix == "bt709"  ? SWS_CS_ITU709
-                                                                                : SWS_CS_ITU601);
-        sws_setColorspaceDetails(sws, coeff, video.color.range == "pc", coeff, 1, 0, 1 << 16,
-                                 1 << 16);
-        uint8_t *dst[] = {bytes.bits(), nullptr, nullptr, nullptr};
-        int stride[] = {int(bytes.bytesPerLine()), 0, 0, 0};
-        auto converted = sws_scale(sws, f->data, f->linesize, 0, f->height, dst, stride);
-        sws_freeContext(sws);
-        if (converted != f->height)
-            throw std::runtime_error("Incomplete 8-bit conversion");
-        auto out = bytes.convertToFormat(QImage::Format_RGBA32FPx4);
+    if (canDecodeRgba8(video)) {
+        auto out = decodeRgba8(video).convertToFormat(QImage::Format_RGBA32FPx4);
         tagImage(out, video.color);
         return out;
     }
@@ -569,9 +589,13 @@ QImage ColorPipeline::convertEncoded(const QImage &image, const VideoColorInfo &
     const bool source2020 = sourcePrimaries == "bt2020", target2020 = targetPrimaries == "bt2020";
     const double targetPeak = peak(target, settings),
                  targetGamma = 1.2 + .42 * std::log10(targetPeak / 1000);
-    for (int y = 0; y < out.height(); ++y) {
-        auto pixels = reinterpret_cast<Pixel *>(out.scanLine(y));
-        for (int x = 0; x < out.width(); ++x) {
+    const auto *gainTable = &hlgGain;
+    auto *output = out.bits();
+    const auto stride = out.bytesPerLine();
+    const int width = out.width();
+    forImageRows(out.size(), [&](int y) {
+        auto pixels = reinterpret_cast<Pixel *>(output + y * stride);
+        for (int x = 0; x < width; ++x) {
             auto &p = pixels[x];
             Vec v{p.r, p.g, p.b};
             for (auto &c : v) {
@@ -585,7 +609,7 @@ QImage ColorPipeline::convertEncoded(const QImage &image, const VideoColorInfo &
                                               : .2126 * v[0] + .7152 * v[1] + .0722 * v[2];
                 const auto gain =
                     light >= 0 && light <= 1
-                        ? lookup(hlgGain, light)
+                        ? lookup(*gainTable, light)
                         : sourcePeak / white * std::pow(std::max(1e-12, light), gamma - 1);
                 for (auto &c : v)
                     c *= gain;
@@ -618,13 +642,46 @@ QImage ColorPipeline::convertEncoded(const QImage &image, const VideoColorInfo &
             p.g = float(v[1]);
             p.b = float(v[2]);
         }
-    }
+    });
     tagImage(out, target);
     return out;
 }
 QImage ColorPipeline::displayRgba(const VideoFrame &frame, const ColorSettings &settings) {
     return convertEncoded(encodedRgba(frame), frame.color, sdrColorInfo(32), settings,
                           isHdrColor(frame.color));
+}
+bool ColorPipeline::supportsSdr8(const VideoColorInfo &c) {
+    return c.componentBits == 8 && (c.primaries == "bt709" || c.primaries == "unknown") &&
+           (c.transfer == "bt709" || c.transfer == "iec61966-2-1" || c.transfer == "unknown");
+}
+QImage ColorPipeline::displaySdr8(const VideoFrame &frame, const ColorSettings &settings) {
+    const bool opaque = frame.native ? canDecodeRgba8(frame, false) : !frame.raster.hasAlphaChannel();
+    if (!opaque || !supportsSdr8(frame.color))
+        return quantize(displayRgba(frame, settings), 8);
+    auto image = frame.native ? decodeRgba8(frame) : frame.raster.convertToFormat(QImage::Format_RGBA8888);
+    if (frame.color.transfer == "bt709") {
+        // swscale already returns 8-bit RGBA. The display transfer has only 256 possible inputs.
+        static const auto toSrgb = [] {
+            std::array<quint8, 256> table;
+            for (int i = 0; i < 256; ++i)
+                table[i] = quint8(std::lround(255 * encode(decode(i / 255., "bt709"), "iec61966-2-1")));
+            return table;
+        }();
+        auto *data = image.bits();
+        const auto stride = image.bytesPerLine();
+        const int width = image.width();
+        const auto *lut = toSrgb.data();
+        forImageRows(image.size(), [&](int y) {
+            auto *p = data + y * stride;
+            for (int x = 0; x < width; ++x, p += 4) {
+                p[0] = lut[p[0]];
+                p[1] = lut[p[1]];
+                p[2] = lut[p[2]];
+            }
+        });
+    }
+    image.setColorSpace(QColorSpace::SRgb);
+    return image;
 }
 QImage ColorPipeline::quantize(const QImage &image, int bits) {
     if (image.isNull())
@@ -651,14 +708,7 @@ QImage ColorPipeline::quantize(const QImage &image, int bits) {
                 row[x] = quint8(std::clamp(double(src[x]) * maximum, 0.0, maximum) + .5);
         }
     };
-    if (qint64(image.width()) * image.height() >= 1024 * 1024) {
-        QList<int> rows(image.height());
-        std::iota(rows.begin(), rows.end(), 0);
-        QtConcurrent::blockingMap(rows, quantizeRow);
-    } else {
-        for (int y = 0; y < image.height(); ++y)
-            quantizeRow(y);
-    }
+    forImageRows(image.size(), quantizeRow);
     out.setColorSpace(image.colorSpace());
     return out;
 }

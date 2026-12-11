@@ -128,6 +128,36 @@ void restoreView(Project &p, int pane) {
     if (pane == primaryViewerPane(p.viewer))
         p.viewer.panZoom = p.panZoomByOwner.value(viewerPaneOwner(p, pane), PanZoom{});
 }
+void applyViewerAssignment(Project &p, int pane, const QString &id, const ViewerSettings &next) {
+    const bool primary = pane == primaryViewerPane(next);
+    const auto previousOwner = viewerPaneOwner(p, primaryViewerPane(p.viewer));
+    const bool ownerChanged = primary && (id.isEmpty() ? p.activeTimelineId : id) != previousOwner;
+    if (primary)
+        p.panZoomByOwner[previousOwner] = p.viewer.panZoom;
+    p.viewer.mode = next.mode;
+    p.viewer.activePane = next.activePane;
+    while (p.viewer.transforms.size() <= pane)
+        p.viewer.transforms.append(ViewTransform{});
+    p.viewTransforms[viewKey(p, pane)] = p.viewer.transforms[pane];
+    while (p.viewer.assignments.size() <= pane)
+        p.viewer.assignments.append(QString{});
+    p.viewer.assignments[pane] = id;
+    restoreView(p, pane);
+    if (ownerChanged) {
+        p.rangeIn = 0;
+        p.rangeOut = -1;
+    }
+}
+void assignFirstFreeVideoPane(Project &p, const MediaSource &source) {
+    if (source.kind != SourceKind::Video || p.viewer.assignments.contains(source.id))
+        return;
+    for (int pane = 0; pane < 4; ++pane) {
+        if (p.viewer.assignments.value(pane).isEmpty()) {
+            applyViewerAssignment(p, pane, source.id, p.viewer);
+            return;
+        }
+    }
+}
 QStringList rootedPaths(const QStringList &paths, const QString &root) {
     QStringList result;
     for (const auto &path : paths)
@@ -261,7 +291,7 @@ struct ReviewSession::Impl {
     bool projectUndo = true;
     bool untrackedDirty = false;
     Rational sequenceFps{24, 1};
-    qint64 defaultOffset = 1;
+    qint64 defaultOffset = 0;
     bool defaultAddTimeline = true;
     bool defaultActivateTimeline = true;
     QString defaultSourceRoot;
@@ -275,6 +305,7 @@ struct ReviewSession::Impl {
     std::atomic_bool stop{false}, exportCancel{false};
     std::atomic<quint64> renderEpoch{0}, audioEpoch{0}, projectEpoch{0};
 #ifdef OPENFRAME_TESTING
+    std::function<void(qint64)> beforeCompositionTestHook;
     std::function<void()> beforePresentationTestHook; // worker-thread-only, consumed once
 #endif
     std::mutex mutex;
@@ -416,22 +447,13 @@ struct ReviewSession::Impl {
         auto id = project.viewer.assignments.value(primaryViewerPane(project.viewer));
         return project.source(id) || project.timeline(id) ? id : project.activeTimelineId;
     }
-    Rational fps() const {
-        auto id = owner();
-        if (auto s = project.source(id))
-            return s->info.fps;
-        auto t = project.timeline(id);
-        return t ? t->fps : project.fps;
-    }
-    qint64 timeAtFrame(qint64 f) const {
-        if (auto s = project.source(owner()))
-            return s->info.frameStartUs(f);
-        return fps().frameToUs(f);
-    }
-    qint64 timeAfterFrame(qint64 f) const {
-        if (auto s = project.source(owner()))
-            return s->info.frameEndUs(f);
-        return fps().frameToUs(f + 1);
+    void clampFrames() {
+        const auto count = viewerDurationFrames(project);
+        frame = std::clamp<qint64>(frame, 0, std::max<qint64>(0, count - 1));
+        if (count > 0) {
+            project.rangeIn = std::min(project.rangeIn, count - 1);
+            project.rangeOut = std::min(project.rangeOut, count - 1);
+        }
     }
     qint64 playedAudioUs() const {
         if (!sink || !audioHadData)
@@ -531,20 +553,16 @@ struct ReviewSession::Impl {
         auto snapshot = project;
         auto timeline = owner();
         const double playRate = scrub ? (rate < 0 ? -1.0 : 1.0) : rate;
-        const auto baseUs = playRate < 0 ? timeAfterFrame(scrub ? frame : anchorFrame)
-                                         : timeAtFrame(scrub ? frame : anchorFrame);
+        const auto timelineClock = viewerFrameClock(project);
+        const auto baseUs = timelineClock.timeAt((scrub ? frame : anchorFrame) + (playRate < 0 ? 1 : 0));
         const bool audible = playRate >= 0 || reverseAudio;
         const bool preservePitch = timeStretching && !scrub;
         const auto deviceFormat = outputFormat;
         const auto first =
             std::clamp<qint64>(project.rangeIn, 0, std::max<qint64>(0, q->durationFrames() - 1));
         const auto last = project.rangeOut < 0 ? q->durationFrames() - 1 : project.rangeOut;
-        const auto lowerUs = scrub ? qint64(0) : timeAtFrame(first);
-        const auto sourceOwner = project.source(timeline);
-        const auto upperUs =
-            sourceOwner
-                ? sourceOwner->info.frameEndUs(scrub ? sourceOwner->info.frameCount() - 1 : last)
-                : fps().frameToUs((scrub ? q->durationFrames() - 1 : last) + 1);
+        const auto lowerUs = scrub ? qint64(0) : timelineClock.timeAt(first);
+        const auto upperUs = timelineClock.timeAt(scrub ? q->durationFrames() : last + 1);
         ++pendingAudio;
         enqueue(
             [this, epoch, snapshot = std::move(snapshot), timeline, playRate, baseUs, outputStartUs,
@@ -654,6 +672,13 @@ struct ReviewSession::Impl {
     }
 };
 #ifdef OPENFRAME_TESTING
+void ReviewSessionTestAccess::beforeNextComposition(ReviewSession &session,
+                                                   std::function<void(qint64)> operation) {
+    auto impl = session.d.get();
+    impl->enqueue([impl, operation = std::move(operation)](MediaEngine &) mutable {
+        impl->beforeCompositionTestHook = std::move(operation);
+    });
+}
 void ReviewSessionTestAccess::beforeNextPresentation(ReviewSession &session,
                                                      std::function<void()> operation) {
     auto impl = session.d.get();
@@ -676,6 +701,9 @@ const Project &ReviewSession::project() const {
 qint64 ReviewSession::currentFrame() const {
     return d->frame;
 }
+qint64 ReviewSession::renderedFrame() const {
+    return d->renderedFrame;
+}
 bool ReviewSession::playing() const {
     return d->playing;
 }
@@ -683,10 +711,7 @@ double ReviewSession::playbackRate() const {
     return d->rate;
 }
 qint64 ReviewSession::durationFrames() const {
-    auto id = d->owner();
-    if (auto source = d->project.source(id))
-        return source->info.frameCount();
-    return d->project.durationFrames(id);
+    return viewerDurationFrames(d->project);
 }
 QString ReviewSession::activeOwnerId() const {
     return d->owner();
@@ -815,7 +840,7 @@ void ReviewSession::newProject() {
     d->project.sourceRootDirectory = d->defaultSourceRoot;
     for (auto &t : d->project.timelines) {
         t.timecodeOffset = d->defaultOffset;
-        t.timecodeOffsetEnabled = d->defaultOffset != 1;
+        t.timecodeOffsetEnabled = d->defaultOffset != 0;
     }
     if (!d->defaultAddTimeline) {
         d->project.timelines.clear();
@@ -867,6 +892,7 @@ bool ReviewSession::openProject(const QString &path) {
     d->invalidatePreview();
     d->project = std::move(p);
     d->frame = 0;
+    d->clampFrames();
     d->undo.clear();
     d->annotationStacks.clear();
     d->enqueue([](MediaEngine &e) { e.clear(); });
@@ -1027,7 +1053,43 @@ bool ReviewSession::importProject(const QString &path) {
     });
     return true;
 }
-void ReviewSession::importMedia(const QStringList &inputPaths) {
+void ReviewSession::addImportedSource(MediaSource source, const ImportTarget &target) {
+    if (!target.sourceId.isEmpty())
+        source.id = target.sourceId;
+    if (target.timecodeOffset) {
+        source.timecodeOffset = *target.timecodeOffset;
+        source.timecodeOffsetEnabled = true;
+    }
+    auto next = d->project.viewer;
+    if (target.pane >= 0) {
+        showViewerPane(next, target.pane);
+        if (target.pane == primaryViewerPane(next))
+            pause();
+    }
+    const bool sequence = source.kind == SourceKind::Sequence;
+    mutateProject(sequence ? "Import image sequence" : "Import media", [&](Project &p) {
+        p.sources.append(source);
+        for (auto &timeline : p.timelines) {
+            if (timeline.id != p.defaultTimelineId)
+                continue;
+            Clip clip;
+            clip.id = newId();
+            clip.sourceId = source.id;
+            clip.name = source.name;
+            if (!sequence) {
+                clip.inFrame = source.inFrame;
+                clip.outFrame = source.outFrame;
+            }
+            timeline.clips.append(clip);
+            break;
+        }
+        if (target.pane >= 0)
+            applyViewerAssignment(p, target.pane, source.id, next);
+        else if (target.assignFirstFreePane)
+            assignFirstFreeVideoPane(p, source);
+    });
+}
+void ReviewSession::importMedia(const QStringList &inputPaths, ImportTarget target) {
     auto paths = rootedPaths(inputPaths, d->project.sourceRootDirectory);
     if (paths.isEmpty())
         return;
@@ -1036,7 +1098,7 @@ void ReviewSession::importMedia(const QStringList &inputPaths) {
     auto epoch = d->projectEpoch.load();
     ++d->imports;
     emit busyChanged(true);
-    d->enqueueImport([this, paths, epoch, defaultOffset, sequenceFps](MediaEngine &) {
+    d->enqueueImport([this, paths, epoch, defaultOffset, sequenceFps, target](MediaEngine &) {
         for (const auto &path : paths) {
             if (d->stop || epoch != d->projectEpoch)
                 break;
@@ -1047,30 +1109,16 @@ void ReviewSession::importMedia(const QStringList &inputPaths) {
                 auto source = probeMedia(
                     path, [this, epoch]() { return d->stop || epoch != d->projectEpoch; });
                 source.timecodeOffset = defaultOffset;
-                source.timecodeOffsetEnabled = defaultOffset != 1;
+                source.timecodeOffsetEnabled = defaultOffset != 0;
                 if (source.kind == SourceKind::Image) {
                     source.info.fps = sequenceFps;
                     source.info.timeBase = {sequenceFps.den, sequenceFps.num};
                     source.info.durationUs = sequenceFps.frameToUs(1);
                 }
-                d->post([epoch, source = std::move(source)](ReviewSession *s) {
+                d->post([epoch, target, source = std::move(source)](ReviewSession *s) {
                     if (epoch != s->d->projectEpoch)
                         return;
-                    s->mutateProject("Import media", [&](Project &p) {
-                        p.sources.append(source);
-                        auto target = p.defaultTimelineId;
-                        for (auto &t : p.timelines)
-                            if (t.id == target) {
-                                Clip c;
-                                c.id = newId();
-                                c.sourceId = source.id;
-                                c.name = source.name;
-                                c.inFrame = source.inFrame;
-                                c.outFrame = source.outFrame;
-                                t.clips.append(c);
-                                break;
-                            }
-                    });
+                    s->addImportedSource(source, target);
                     emit s->status("Imported " + source.name);
                 });
             } catch (const std::exception &e) {
@@ -1090,7 +1138,7 @@ void ReviewSession::importMedia(const QStringList &inputPaths) {
         });
     });
 }
-void ReviewSession::importImageSequence(const QStringList &inputPaths, Rational fps) {
+void ReviewSession::importImageSequence(const QStringList &inputPaths, Rational fps, ImportTarget target) {
     auto paths = rootedPaths(inputPaths, d->project.sourceRootDirectory);
     if (paths.isEmpty())
         return;
@@ -1100,27 +1148,16 @@ void ReviewSession::importImageSequence(const QStringList &inputPaths, Rational 
     auto epoch = d->projectEpoch.load();
     ++d->imports;
     emit busyChanged(true);
-    d->enqueueImport([this, paths, fps, epoch, defaultOffset](MediaEngine &) {
+    d->enqueueImport([this, paths, fps, epoch, defaultOffset, target](MediaEngine &) {
         try {
             auto source = probeImageSequence(
                 paths, fps, [this, epoch]() { return d->stop || epoch != d->projectEpoch; });
             source.timecodeOffset = defaultOffset;
-            source.timecodeOffsetEnabled = defaultOffset != 1;
-            d->post([epoch, source = std::move(source)](ReviewSession *s) {
+            source.timecodeOffsetEnabled = defaultOffset != 0;
+            d->post([epoch, target, source = std::move(source)](ReviewSession *s) {
                 if (epoch != s->d->projectEpoch)
                     return;
-                s->mutateProject("Import image sequence", [&](Project &p) {
-                    p.sources.append(source);
-                    for (auto &t : p.timelines)
-                        if (t.id == (p.defaultTimelineId)) {
-                            Clip c;
-                            c.id = newId();
-                            c.sourceId = source.id;
-                            c.name = source.name;
-                            t.clips.append(c);
-                            break;
-                        }
-                });
+                s->addImportedSource(source, target);
             });
         } catch (const std::exception &e) {
             d->post([epoch, message = QString::fromUtf8(e.what())](ReviewSession *s) {
@@ -1247,9 +1284,14 @@ void ReviewSession::applyProject(const Project &p) {
     }
     ++d->presentationEpoch;
     const bool running = d->playing;
+    const auto oldClock = viewerFrameClock(d->project);
+    const auto newClock = viewerFrameClock(p);
+    if (d->owner() == viewerPaneOwner(p, primaryViewerPane(p.viewer)) &&
+        oldClock.fps.value() != newClock.fps.value())
+        d->frame = oldClock.mapTo(d->frame, newClock);
     d->invalidatePreview();
     d->project = p;
-    d->frame = std::clamp<qint64>(d->frame, 0, std::max<qint64>(0, durationFrames() - 1));
+    d->clampFrames();
     if (running)
         d->startTransport();
     emit projectChanged();
@@ -1277,6 +1319,9 @@ void ReviewSession::mutateProject(const QString &label,
 }
 void ReviewSession::seek(qint64 frame, bool scrub) {
     seekInternal(frame, scrub, scrub);
+}
+void ReviewSession::syncFrame(qint64 frame) {
+    seekInternal(frame, false, false, true);
 }
 void ReviewSession::navigate(qint64 frame, bool scrub) {
     seekInternal(frame, true, scrub, true);
@@ -1306,9 +1351,9 @@ void ReviewSession::seekInternal(qint64 frame, bool navigation, bool scrub, bool
     // in-flight exact result instead of perpetually invalidating it.
     if (allowProgress && bounded == d->frame)
         return;
-    // During a drag, allow bounded progress from exact previously requested frames.
-    // An absolute seek (including mouse release) is a hard latest-frame barrier.
-    if (!allowProgress || d->playing)
+    // Drag and sync samples share a presentation even when playback is running.
+    // An absolute seek (including mouse release) invalidates the in-flight image.
+    if (!allowProgress)
         ++d->presentationEpoch;
     d->frame = bounded;
     if (d->playing)
@@ -1353,16 +1398,15 @@ void ReviewSession::startPlayback() {
 }
 void ReviewSession::pause() {
     const bool wasEmptyDelay = d->delayActive && d->project.loopHoldEmpty;
+    const bool wasPlaying = d->playing;
     d->delayActive = false;
-    if (d->playing) {
+    if (wasPlaying) {
         d->playing = false;
         d->timer.stop();
         emit playbackChanged(false);
-        if (d->hideAnnotations)
-            requestFrame();
     }
     d->resetAudio();
-    if (wasEmptyDelay) {
+    if (wasPlaying || wasEmptyDelay) {
         ++d->presentationEpoch;
         requestFrame();
     }
@@ -1474,31 +1518,24 @@ void ReviewSession::setActiveTimeline(const QString &id) {
     if (d->autoplay)
         play();
 }
-void ReviewSession::assignViewer(int pane, const QString &id) {
-    if (pane >= 0 && pane < 4 && d->project.viewer.assignments.value(pane) == id)
-        return;
+void ReviewSession::assignViewer(int pane, const QString &id, bool show) {
     if (pane < 0 || pane > 3 ||
         (!id.isEmpty() && !d->project.source(id) && !d->project.timeline(id))) {
         emit error("Invalid viewer assignment");
         return;
     }
-    const bool primary = pane == primaryViewerPane(d->project.viewer);
+    const auto &current = d->project.viewer;
+    auto next = current;
+    if (show)
+        showViewerPane(next, pane);
+    if (current.assignments.value(pane) == id && current.mode == next.mode &&
+        current.activePane == next.activePane)
+        return;
+    const bool primary = pane == primaryViewerPane(next);
     if (primary)
         pause();
     mutateProject("Assign viewer", [&](Project &p) {
-        if (primary)
-            p.panZoomByOwner[viewerPaneOwner(p, pane)] = p.viewer.panZoom;
-        while (p.viewer.transforms.size() <= pane)
-            p.viewer.transforms.append(ViewTransform{});
-        p.viewTransforms[viewKey(p, pane)] = p.viewer.transforms[pane];
-        while (p.viewer.assignments.size() <= pane)
-            p.viewer.assignments.append(QString{});
-        p.viewer.assignments[pane] = id;
-        restoreView(p, pane);
-        if (primary) {
-            p.rangeIn = 0;
-            p.rangeOut = -1;
-        }
+        applyViewerAssignment(p, pane, id, next);
     });
     if (primary && d->autoplay)
         play();
@@ -1576,6 +1613,7 @@ bool ReviewSession::commitViewerPreview(quint64 token, const QString &label) {
 void ReviewSession::clearViewerPreview(quint64 token) {
     if (token && token == d->previewToken) {
         d->invalidatePreview();
+        ++d->presentationEpoch;
         requestFrame();
     }
 }
@@ -1590,12 +1628,12 @@ QString ReviewSession::addTimeline(const QString &name) {
         t.name = name;
         t.fps = p.fps;
         t.timecodeOffset = d->defaultOffset;
-        t.timecodeOffsetEnabled = d->defaultOffset != 1;
+        t.timecodeOffsetEnabled = d->defaultOffset != 0;
         p.timelines.append(t);
     });
     return id;
 }
-void ReviewSession::appendSource(const QString &sourceId, const QString &timelineId) {
+void ReviewSession::appendSource(const QString &sourceId, const QString &timelineId, bool assignFirstFreePane) {
     auto source = d->project.source(sourceId);
     if (!source)
         return;
@@ -1610,6 +1648,8 @@ void ReviewSession::appendSource(const QString &sourceId, const QString &timelin
                 c.inFrame = source->inFrame;
                 c.outFrame = source->outFrame;
                 t.clips.append(c);
+                if (assignFirstFreePane)
+                    assignFirstFreeVideoPane(p, *source);
                 break;
             }
     });
@@ -1695,17 +1735,20 @@ void ReviewSession::requestFrame(bool scrub) {
     const bool emptyFrame = d->delayActive && d->project.loopHoldEmpty;
     d->enqueue(
         [this, epoch, presentation, snapshot = std::move(snapshot), frame,
-         emptyFrame, comparison = d->comparisonPreview](MediaEngine &engine) {
-            if (d->stop || epoch != d->renderEpoch)
+         emptyFrame, playing = d->playing, comparison = d->comparisonPreview](MediaEngine &engine) {
+            // enqueue() keeps only the newest pending render. Let the one already
+            // running finish so a slow composition can still advance during playback or a drag.
+            const auto cancelled = [this, presentation] {
+                return d->stop || presentation != d->presentationEpoch;
+            };
+            if (cancelled())
                 return;
             try {
-                QElapsedTimer operationClock;
-                operationClock.start();
-                MediaOperation operation(engine, [this, epoch, presentation, operationClock,
-                                                  mixing = bool(comparison)] {
-                    return d->stop || presentation != d->presentationEpoch ||
-                           (!mixing && epoch != d->renderEpoch && operationClock.elapsed() >= 80);
-                });
+                MediaOperation operation(engine, cancelled);
+#ifdef OPENFRAME_TESTING
+                if (auto hook = std::exchange(d->beforeCompositionTestHook, {}))
+                    hook(frame);
+#endif
                 QImage image;
                 if (emptyFrame) {
                     image = QImage(snapshot.viewer.outputSize, QImage::Format_RGBA8888);
@@ -1720,7 +1763,7 @@ void ReviewSession::requestFrame(bool scrub) {
                         comparison->showAnnotations = snapshot.viewer.showAnnotations;
                     }
                     image = FrameComposer::compose(snapshot, frame, engine, {}, true,
-                                                   comparison ? &comparison->layers : nullptr);
+                                                   comparison ? &comparison->layers : nullptr, playing);
                 }
 #ifdef OPENFRAME_TESTING
                 if (auto hook = std::exchange(d->beforePresentationTestHook, {}))
@@ -1742,7 +1785,8 @@ void ReviewSession::requestFrame(bool scrub) {
             }
         },
         Impl::JobKind::Render);
-    const auto assignment = evaluateAssignment(d->project, d->owner(), d->frame);
+    const auto ownerFrame = viewerPaneFrame(d->project, d->frame, primaryViewerPane(d->project.viewer));
+    const auto assignment = evaluateAssignment(d->project, d->owner(), ownerFrame);
     const auto scrubSource = assignment ? d->project.source(assignment->audioSourceId) : nullptr;
     if (scrub && d->audioEnabled && d->scrubEnabled && scrubSource && scrubSource->info.hasAudio &&
         !assignment->muted && assignment->gain != 0) {
@@ -1783,17 +1827,16 @@ void ReviewSession::tick() {
             d->scheduledAudioUs += 500000;
         }
     }
-    auto f =
-        d->anchorFrame + (d->rate < 0 ? -1 : 1) *
-                             d->fps().usToFrame(static_cast<qint64>(elapsed * std::abs(d->rate)));
-    if (auto source = d->project.source(d->owner())) {
-        const auto anchorUs =
-            d->rate < 0 ? d->timeAfterFrame(d->anchorFrame) - 1 : d->timeAtFrame(d->anchorFrame);
-        auto us = anchorUs + static_cast<qint64>(elapsed * d->rate);
+    const auto clock = viewerFrameClock(d->project);
+    auto f = d->anchorFrame + (d->rate < 0 ? -1 : 1) *
+                                 clock.fps.usToFrame(static_cast<qint64>(elapsed * std::abs(d->rate)));
+    if (const auto *vfr = clock.vfr) {
+        const auto anchorUs = d->rate < 0 ? clock.timeAt(d->anchorFrame + 1) - 1
+                                          : clock.timeAt(d->anchorFrame);
+        const auto us = anchorUs + static_cast<qint64>(elapsed * d->rate);
         f = us < 0 ? -1
-            : us >= source->info.frameEndUs(source->info.frameCount() - 1)
-                ? source->info.frameCount()
-                : source->info.frameAtUs(us);
+            : us >= clock.timeAt(vfr->frameCount()) ? vfr->frameCount()
+                                                   : vfr->frameAtUs(us);
     }
     auto first =
         std::clamp<qint64>(d->project.rangeIn, 0, std::max<qint64>(0, durationFrames() - 1));
@@ -1823,6 +1866,7 @@ void ReviewSession::tick() {
         if (d->project.loopMode == LoopMode::PingPong) {
             d->rate = -d->rate;
             d->frame = d->rate < 0 ? last : first;
+            emit transportSettingsChanged();
         } else
             d->frame = d->rate < 0 ? last : first;
         d->startTransport();

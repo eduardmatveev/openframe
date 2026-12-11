@@ -27,7 +27,7 @@ struct Rational {
 enum class SourceKind { Video, Audio, Image, Sequence };
 enum class LoopMode { Once, Loop, PingPong };
 // Stored numerically in project files. Keep existing mode values stable.
-enum class ViewerMode { Single, AB, Wipe, Blend, Split, Grid, SingleB };
+enum class ViewerMode { Single, AB, Wipe, Blend, Split, Grid, SingleB, SingleC, SingleD };
 enum class AnnotationTool { Pencil, Arrow, Rectangle, Ellipse, Text, Eraser };
 enum class OverlayType { Off, SafeArea, Grid, Center, DynamicSymmetry, PhiGrid, Custom, Image };
 enum class OverlayShapeType { Line, Rectangle, Ellipse, Polygon, Text };
@@ -95,12 +95,19 @@ struct MediaInfo {
     QVector<qint64> audioSampleStarts;
     QVector<AudioTrack> audioTracks;
     qint64 frameCount() const;
+    qint64 frameCountAtRate(Rational rate, qint64 first = 0, qint64 last = -1) const;
     qint64 frameStartUs(qint64 frame) const;
     qint64 frameEndUs(qint64 frame) const;
     qint64 frameAtUs(qint64 localUs) const;
     qint64 frameAtSamplingUs(qint64 localUs) const; // Quantize onto the stream time-base grid.
 };
 
+struct FrameClock {
+    Rational fps;
+    const MediaInfo *vfr = nullptr;
+    qint64 timeAt(qint64 frame) const;
+    qint64 mapTo(qint64 frame, FrameClock target) const;
+};
 struct MediaSource {
     QString id;
     QString name;
@@ -311,9 +318,15 @@ QJsonObject videoColorToJson(const VideoColorInfo &);
 bool isSinglePaneMode(ViewerMode);
 int primaryViewerPane(const ViewerSettings &);
 int activeViewerPane(const ViewerSettings &);
+void showViewerPane(ViewerSettings &, int pane);
+QString assignedViewerNames(const ViewerSettings &, const QString &sourceId, const QString &timelineId = {});
 QRectF viewerPaneRect(const ViewerSettings &, int pane); // normalized composition coordinates
 int viewerPaneAt(const ViewerSettings &, QPointF normalizedPosition);
 QString viewerPaneOwner(const Project &, int pane);
+const Timeline *viewerTimeline(const Project &, const QString &owner = {});
+FrameClock viewerFrameClock(const Project &, const QString &owner = {});
+qint64 viewerDurationFrames(const Project &, const QString &owner = {});
+qint64 sampleOwnerFrame(const Project &, const QString &owner, FrameClock clock, qint64 frame);
 qint64 viewerPaneFrame(const Project &, qint64 frame, int pane);
 QString displayedAnnotationOwner(const Project &);
 qint64 displayedAnnotationFrame(const Project &, qint64 frame);

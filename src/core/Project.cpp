@@ -10,6 +10,7 @@
 #include <QSet>
 #include <QUuid>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -19,6 +20,12 @@ extern "C" {
 
 namespace openframe {
 namespace {
+constexpr std::array singleViews{ViewerMode::Single, ViewerMode::SingleB, ViewerMode::SingleC,
+                                 ViewerMode::SingleD};
+int fixedViewerPane(ViewerMode mode) {
+    const auto it = std::find(singleViews.begin(), singleViews.end(), mode);
+    return it == singleViews.end() ? -1 : int(it - singleViews.begin());
+}
 qint64 rescale(qint64 n, qint64 a, qint64 b) {
     return b > 0 && a >= 0 ? av_rescale_rnd(n, a, b, AV_ROUND_DOWN) : 0;
 }
@@ -384,6 +391,22 @@ qint64 MediaInfo::frameAtSamplingUs(qint64 us) const {
     auto it = std::upper_bound(framePts.begin(), framePts.end(), ticks);
     return std::max<qint64>(0, std::distance(framePts.begin(), it) - 1);
 }
+qint64 FrameClock::timeAt(qint64 frame) const {
+    if (!vfr)
+        return fps.frameToUs(frame);
+    return frame < vfr->frameCount() ? vfr->frameStartUs(frame)
+                                     : vfr->frameEndUs(vfr->frameCount() - 1);
+}
+qint64 FrameClock::mapTo(qint64 frame, FrameClock target) const {
+    if (vfr == target.vfr && fps == target.fps)
+        return frame;
+    if (target.vfr)
+        return target.vfr->frameAtSamplingUs(timeAt(frame));
+    if (vfr)
+        return target.fps.usToFrame(timeAt(frame));
+    return av_rescale_q_rnd(frame, {int(fps.den), int(fps.num)},
+                            {int(target.fps.den), int(target.fps.num)}, AV_ROUND_DOWN);
+}
 QString newId() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
@@ -521,21 +544,39 @@ const Timeline *Project::activeTimeline() const {
     return timeline(activeTimelineId);
 }
 bool isSinglePaneMode(ViewerMode mode) {
-    return mode == ViewerMode::Single || mode == ViewerMode::SingleB || mode == ViewerMode::AB;
+    return mode == ViewerMode::AB || fixedViewerPane(mode) >= 0;
 }
 int primaryViewerPane(const ViewerSettings &v) {
-    return v.mode == ViewerMode::SingleB ? 1 : 0;
+    return std::max(0, fixedViewerPane(v.mode));
 }
 int activeViewerPane(const ViewerSettings &v) {
-    if (v.mode == ViewerMode::Single || v.mode == ViewerMode::SingleB)
-        return primaryViewerPane(v);
-    return std::clamp(v.activePane, 0, v.mode == ViewerMode::Grid ? 3 : 1);
+    if (const auto pinned = fixedViewerPane(v.mode); pinned >= 0)
+        return pinned;
+    return std::clamp(v.activePane, 0, v.mode == ViewerMode::Grid || v.mode == ViewerMode::AB ? 3 : 1);
+}
+void showViewerPane(ViewerSettings &v, int pane) {
+    if (pane < 0 || pane >= int(singleViews.size()))
+        return;
+    if (fixedViewerPane(v.mode) >= 0)
+        v.mode = singleViews[pane];
+    else if (pane >= 2 && v.mode != ViewerMode::AB)
+        v.mode = ViewerMode::Grid;
+    v.activePane = pane;
+}
+QString assignedViewerNames(const ViewerSettings &v, const QString &sourceId, const QString &timelineId) {
+    QStringList names;
+    for (int pane = 0; pane < 4; ++pane) {
+        const auto id = v.assignments.value(pane);
+        if (!id.isEmpty() && (id == sourceId || id == timelineId))
+            names.append(QString(QChar('A' + pane)));
+    }
+    return names.join(", ");
 }
 QRectF viewerPaneRect(const ViewerSettings &v, int pane) {
-    if (pane < 0 || pane > (v.mode == ViewerMode::Grid ? 3 : 1))
-        return {};
     if (isSinglePaneMode(v.mode))
         return pane == activeViewerPane(v) ? QRectF(0, 0, 1, 1) : QRectF{};
+    if (pane < 0 || pane > (v.mode == ViewerMode::Grid ? 3 : 1))
+        return {};
     if (v.mode == ViewerMode::Split)
         return v.splitVertical ? QRectF(pane * .5, 0, .5, 1) : QRectF(0, pane * .5, 1, .5);
     if (v.mode == ViewerMode::Grid)
@@ -555,10 +596,41 @@ QString viewerPaneOwner(const Project &p, int pane) {
     const auto owner = p.viewer.assignments.value(pane);
     return owner.isEmpty() ? p.activeTimelineId : owner;
 }
+const Timeline *viewerTimeline(const Project &p, const QString &owner) {
+    const auto id = owner.isEmpty() ? viewerPaneOwner(p, primaryViewerPane(p.viewer)) : owner;
+    if (const auto *t = p.timeline(id))
+        return t;
+    return p.activeTimeline();
+}
+FrameClock viewerFrameClock(const Project &p, const QString &owner) {
+    const auto id = owner.isEmpty() ? viewerPaneOwner(p, primaryViewerPane(p.viewer)) : owner;
+    const auto *timeline = viewerTimeline(p, id);
+    const auto rate = timeline ? timeline->fps : p.fps;
+    const auto *s = p.source(id);
+    // A standalone VFR clip at its native rate keeps its actual presentation timestamps.
+    if (s && s->info.variableFrameRate && s->info.fps.value() == rate.value())
+        return {rate, &s->info};
+    return {rate};
+}
+qint64 viewerDurationFrames(const Project &p, const QString &owner) {
+    const auto id = owner.isEmpty() ? viewerPaneOwner(p, primaryViewerPane(p.viewer)) : owner;
+    if (const auto *s = p.source(id)) {
+        const auto clock = viewerFrameClock(p, id);
+        return clock.vfr ? s->info.frameCount() : s->info.frameCountAtRate(clock.fps);
+    }
+    return p.durationFrames(id);
+}
+qint64 sampleOwnerFrame(const Project &p, const QString &owner, FrameClock clock, qint64 frame) {
+    if (const auto *s = p.source(owner)) {
+        const auto &info = s->info;
+        const auto native = clock.mapTo(frame, {info.fps, info.variableFrameRate ? &info : nullptr});
+        return std::clamp<qint64>(native, 0, std::max<qint64>(0, info.frameCount() - 1));
+    }
+    const auto *t = p.timeline(owner);
+    return t ? clock.mapTo(frame, {t->fps}) : frame;
+}
 qint64 viewerPaneFrame(const Project &p, qint64 frame, int pane) {
-    if (const auto source = p.source(viewerPaneOwner(p, pane)))
-        return std::clamp<qint64>(frame, 0, std::max<qint64>(0, source->info.frameCount() - 1));
-    return frame;
+    return sampleOwnerFrame(p, viewerPaneOwner(p, pane), viewerFrameClock(p), frame);
 }
 QString displayedAnnotationOwner(const Project &p) {
     return viewerPaneOwner(p, activeViewerPane(p.viewer));
@@ -570,11 +642,11 @@ qint64 frameDisplayOffset(const Project &p, const QString &ownerId) {
     auto id = ownerId;
     if (id.isEmpty())
         id = viewerPaneOwner(p, primaryViewerPane(p.viewer));
-    if (auto source = p.source(id))
-        return source->timecodeOffsetEnabled ? source->timecodeOffset : 1;
-    if (auto timeline = p.timeline(id))
-        return timeline->timecodeOffsetEnabled ? timeline->timecodeOffset : 1;
-    return 1;
+    if (const auto *source = p.source(id); source && source->timecodeOffsetEnabled)
+        return source->timecodeOffset;
+    if (const auto *timeline = p.timeline(id); timeline && timeline->timecodeOffsetEnabled)
+        return timeline->timecodeOffset;
+    return 0;
 }
 qint64 displayFrameNumber(const Project &p, const QString &ownerId, qint64 frame) {
     return frame + frameDisplayOffset(p, ownerId);
@@ -582,25 +654,19 @@ qint64 displayFrameNumber(const Project &p, const QString &ownerId, qint64 frame
 qint64 frameFromDisplay(const Project &p, const QString &ownerId, qint64 frame) {
     return frame - frameDisplayOffset(p, ownerId);
 }
+qint64 MediaInfo::frameCountAtRate(Rational rate, qint64 first, qint64 last) const {
+    last = last < 0 ? frameCount() - 1 : std::min(last, frameCount() - 1);
+    if (last < first)
+        return 0;
+    const AVRational period{int(rate.den), int(rate.num)};
+    if (hasVideo && !variableFrameRate)
+        return av_rescale_q_rnd(last - first + 1, {int(fps.den), int(fps.num)}, period, AV_ROUND_UP);
+    const auto us = frameEndUs(last) - frameStartUs(first);
+    return std::max<qint64>(1, av_rescale_q_rnd(us, {1, 1000000}, period, AV_ROUND_UP));
+}
 qint64 clipDurationFrames(const Project &p, const Timeline &t, const Clip &c) {
-    auto s = p.source(c.sourceId);
-    if (!s)
-        return 0;
-    auto last =
-        c.outFrame < 0 ? s->info.frameCount() - 1 : std::min(c.outFrame, s->info.frameCount() - 1);
-    if (last < c.inFrame)
-        return 0;
-    if (s->info.hasVideo && !s->info.variableFrameRate)
-        return std::max<qint64>(
-            1, av_rescale_q_rnd(
-                   last - c.inFrame + 1,
-                   {static_cast<int>(s->info.fps.den), static_cast<int>(s->info.fps.num)},
-                   {static_cast<int>(t.fps.den), static_cast<int>(t.fps.num)}, AV_ROUND_UP));
-    auto us = s->info.frameEndUs(last) - s->info.frameStartUs(c.inFrame);
-    return std::max<qint64>(
-        1,
-        av_rescale_q_rnd(us, {1, 1000000},
-                         {static_cast<int>(t.fps.den), static_cast<int>(t.fps.num)}, AV_ROUND_UP));
+    const auto *s = p.source(c.sourceId);
+    return s ? s->info.frameCountAtRate(t.fps, c.inFrame, c.outFrame) : 0;
 }
 qint64 Project::durationFrames(const QString &id) const {
     auto t = timeline(id.isEmpty() ? activeTimelineId : id);
@@ -1161,7 +1227,7 @@ bool projectFromJson(const QJsonObject &o, Project &out, QString *error, const Q
         }
         auto v = o["viewer"].toObject();
         p.viewer.mode = static_cast<ViewerMode>(
-            std::clamp(v["mode"].toInt(), 0, static_cast<int>(ViewerMode::SingleB)));
+            std::clamp(v["mode"].toInt(), 0, static_cast<int>(ViewerMode::SingleD)));
         for (auto id : v["assignments"].toArray())
             p.viewer.assignments.append(id.toString());
         p.viewer.activePane = std::clamp(v["activePane"].toInt(), 0, 3);

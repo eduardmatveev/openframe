@@ -502,16 +502,17 @@ struct MediaDecoder::Impl {
         checkCancel(cancelled);
         checkCancel(operationCancelled);
     }
-    bool canContinue(qint64 ordinal) const {
+    qint64 keyframeAtOrBefore(qint64 ordinal) const {
+        const auto next = std::upper_bound(keyframes.cbegin(), keyframes.cend(), ordinal);
+        return next == keyframes.cbegin() ? -1 : *std::prev(next);
+    }
+    bool canContinue(qint64 ordinal, qint64 seekKeyframe) const {
         if (eof || lastOrdinal < 0 || ordinal <= lastOrdinal)
             return false;
         if (ordinal == lastOrdinal + 1)
             return true;
-        auto next = std::upper_bound(keyframes.cbegin(), keyframes.cend(), ordinal);
-        if (next == keyframes.cbegin())
-            return ordinal - lastOrdinal <= 32;
-        // Advancing within the same GOP is cheaper than rewinding and decoding it again.
-        return *std::prev(next) <= lastOrdinal;
+        // Continue if seeking would rewind over frames we already decoded.
+        return seekKeyframe < 0 ? ordinal - lastOrdinal <= 32 : seekKeyframe <= lastOrdinal;
     }
     ~Impl() {
         sws_freeContext(sws);
@@ -575,11 +576,15 @@ VideoFrame MediaDecoder::nativeFrame(qint64 ordinal) {
     }
     d->initVideo();
     auto ctx = d->videoCodec->ctx;
-    auto stream = d->video->format->streams[d->videoCodec->stream];
-    auto target = d->source.info.framePts[ordinal];
-    if (ordinal > 0 && d->source.info.framePts[ordinal - 1] == target)
-        --target;
-    if (!d->canContinue(ordinal)) {
+    // MP4 indexes can use decode timestamps. Start before the reorder delay so
+    // an I-frame following the requested B-frame cannot become the seek target.
+    const auto beforeReorder = std::max<qint64>(0, ordinal - ctx->has_b_frames);
+    const auto keyframe = d->keyframeAtOrBefore(beforeReorder);
+    if (!d->canContinue(ordinal, keyframe)) {
+        const auto anchor = keyframe < 0 ? beforeReorder : keyframe;
+        auto target = d->source.info.framePts[anchor];
+        if (anchor > 0 && d->source.info.framePts[anchor - 1] == target)
+            --target;
         check(av_seek_frame(d->video->format, d->videoCodec->stream, target, AVSEEK_FLAG_BACKWARD),
               "Seek video");
         avcodec_flush_buffers(ctx);

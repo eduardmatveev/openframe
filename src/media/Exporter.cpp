@@ -102,9 +102,9 @@ void publishSequence(const QString &stage, const QString &destination, bool over
             ("Export completed, but old output backups remain in: " + backup).toStdString());
     QDir().rmdir(stage);
 }
-QVector<float> selectedAudio(MediaEngine &engine, const Project &project, const QString &timelineId,
+QVector<float> selectedAudio(MediaEngine &engine, const Project &project, const QString &owner,
                              const QVector<qint64> &frames, AVRational frameTimeBase,
-                             qint64 outputStart, qint64 count, const MediaSource *sourceOwner) {
+                             qint64 outputStart, qint64 count, FrameClock clock) {
     QVector<float> result(count * 2, 0.0f);
     qint64 done = 0;
     while (done < count) {
@@ -113,22 +113,13 @@ QVector<float> selectedAudio(MediaEngine &engine, const Project &project, const 
         index = std::clamp<qint64>(index, 0, frames.size() - 1);
         auto frameStart = av_rescale_q(index, frameTimeBase, {1, 48000});
         qint64 runEnd = index + 1;
-        while (!sourceOwner && runEnd < frames.size() && frames[runEnd] == frames[runEnd - 1] + 1)
+        while (!clock.vfr && runEnd < frames.size() && frames[runEnd] == frames[runEnd - 1] + 1)
             ++runEnd;
         auto endSample = av_rescale_q(runEnd, frameTimeBase, {1, 48000});
         auto amount = std::min(count - done, std::max<qint64>(1, endSample - position));
-        const auto sourceStartUs = project.timeline(timelineId)->fps.frameToUs(frames[index]) +
-                                   av_rescale(position - frameStart, 1000000, 48000);
-        auto data =
-            sourceOwner
-                ? engine.sourceAudio(
-                      *sourceOwner,
-                      sourceAudioTime(*sourceOwner,
-                                      sourceOwner->info.frameStartUs(frames[index]) +
-                                          av_rescale(position - frameStart, 1000000, 48000)),
-                      av_rescale(amount, 1000000, 48000))
-                : engine.timelineAudio(project, timelineId, sourceStartUs,
-                                       av_rescale(amount, 1000000, 48000));
+        const auto startUs =
+            clock.timeAt(frames[index]) + av_rescale(position - frameStart, 1000000, 48000);
+        auto data = engine.ownerAudio(project, owner, startUs, av_rescale(amount, 1000000, 48000));
         auto copy = std::min<qint64>(amount, data.size() / 2);
         if (copy > 0)
             std::memcpy(result.data() + done * 2, data.constData(),
@@ -173,8 +164,11 @@ ColorPlan colorPlan(const Project &p,const ExportSettings &s) {
             for(auto it=source.info.frameColors.upperBound(first);it!=source.info.frameColors.cend()&&it.key()<=last;++it)accept(it.value());
         };
         const auto owner=exportOwner(p,s);
-        if(auto source=p.source(owner))sourceRange(*source,s.firstFrame,s.lastFrame);
-        else if(auto timeline=p.timeline(owner)) {
+        if (const auto *assignedSource = p.source(owner)) {
+            const auto clock = viewerFrameClock(p, owner);
+            sourceRange(*assignedSource, sampleOwnerFrame(p, owner, clock, s.firstFrame),
+                        s.lastFrame < 0 ? -1 : sampleOwnerFrame(p, owner, clock, s.lastFrame));
+        } else if(auto timeline=p.timeline(owner)) {
             qint64 start=0;auto last=s.lastFrame<0?p.durationFrames(owner)-1:s.lastFrame;
             for(const auto &clip:timeline->clips) {
                 const auto count=clipDurationFrames(p,*timeline,clip);
@@ -370,42 +364,20 @@ QString exportProject(const Project &project, const ExportSettings &requested,
     auto settings = requested;
     const auto color=colorPlan(project,settings);
     Project snapshot = project;
-    auto timelineId =
-        settings.timelineId.isEmpty() ? snapshot.activeTimelineId : settings.timelineId;
-    QString sourceOwnerId;
-    const auto primary = exportOwner(snapshot, settings);
-    if (!primary.isEmpty()) {
-        if (snapshot.timeline(primary))
-            timelineId = primary;
-        else if (auto source = snapshot.source(primary)) {
-            sourceOwnerId = primary;
-            Timeline sourceTimeline;
-            sourceTimeline.id = newId();
-            sourceTimeline.name = source->name;
-            sourceTimeline.fps = source->info.fps;
-            Clip clip;
-            clip.id = newId();
-            clip.sourceId = source->id;
-            clip.inFrame = source->inFrame;
-            clip.outFrame = source->outFrame;
-            sourceTimeline.clips.append(clip);
-            timelineId = sourceTimeline.id;
-            snapshot.timelines.append(sourceTimeline);
-        }
-    }
-    auto t = snapshot.timeline(timelineId);
-    if (!t)
+    const auto owner = exportOwner(snapshot, settings);
+    if (snapshot.timeline(owner))
+        snapshot.activeTimelineId = owner;
+    else if (!snapshot.source(owner))
         throw std::runtime_error("Export timeline does not exist");
+    const auto clock = viewerFrameClock(snapshot, owner);
+    const auto displayClock = viewerFrameClock(snapshot);
     const bool automaticRate = settings.outputFps.num == 0 && settings.outputFps.den == 0;
     if (!automaticRate && (!settings.outputFps.valid() || settings.outputFps.num > 1000000 ||
                            settings.outputFps.den > 1000000 || settings.outputFps.value() < .001 ||
                            settings.outputFps.value() > 1000))
         throw std::runtime_error("Output FPS must be a rational rate between 0.001 and 1000");
-    const auto outputFps = automaticRate ? t->fps : settings.outputFps;
-    const auto sourceOwner = snapshot.source(sourceOwnerId);
-    const auto annotationOwner = sourceOwner ? sourceOwnerId : timelineId;
-    auto duration =
-        sourceOwner ? sourceOwner->info.frameCount() : snapshot.durationFrames(timelineId);
+    const auto outputFps = automaticRate ? clock.fps : settings.outputFps;
+    const auto duration = viewerDurationFrames(snapshot, owner);
     settings.firstFrame = std::max<qint64>(0, settings.firstFrame);
     settings.lastFrame =
         settings.lastFrame < 0 ? duration - 1 : std::min(settings.lastFrame, duration - 1);
@@ -429,7 +401,7 @@ QString exportProject(const Project &project, const ExportSettings &requested,
     QVector<qint64> selectedFrames;
     if (settings.bookmarksOnly) {
         for (const auto &b : snapshot.bookmarks)
-            if (b.timelineId == annotationOwner && b.frame >= settings.firstFrame &&
+            if (b.timelineId == owner && b.frame >= settings.firstFrame &&
                 b.frame <= settings.lastFrame)
                 selectedFrames.append(b.frame);
         std::sort(selectedFrames.begin(), selectedFrames.end());
@@ -442,10 +414,17 @@ QString exportProject(const Project &project, const ExportSettings &requested,
         throw std::runtime_error("No frames match the export selection");
     qint64 count = selectedFrames.size();
     MediaEngine engine(256, cancelled);
-    snapshot.activeTimelineId = timelineId;
     snapshot.viewer.outputSize = settings.size;
     if (settings.overrideAnnotationBackground)
         snapshot.viewer.annotationBackground = settings.annotationBackground;
+    auto renderFrame = [&](qint64 frame) {
+        if (settings.viewerComposition)
+            return FrameComposer::composeHighPrecision(snapshot, clock.mapTo(frame, displayClock),
+                                                       engine, settings.size, settings.includeAnnotations);
+        return FrameComposer::timelineHighPrecision(
+            snapshot, owner, sampleOwnerFrame(snapshot, owner, clock, frame), engine, settings.size,
+            settings.includeAnnotations, color.preserve ? &color.color : nullptr);
+    };
     if (settings.kind == ExportKind::ImageSequence) {
         if (settings.sequencePadding < 1 || settings.sequencePadding > 18 ||
             settings.sequenceBaseName.isEmpty() || settings.sequenceBaseName.contains('/') ||
@@ -473,16 +452,12 @@ QString exportProject(const Project &project, const ExportSettings &requested,
         try {
             for (qint64 i = 0; i < count; ++i) {
                 cancel(cancelled);
-                auto image =
-                    settings.viewerComposition
-                        ? FrameComposer::composeHighPrecision(snapshot,selectedFrames[i],engine,settings.size,settings.includeAnnotations)
-                        : FrameComposer::timelineHighPrecision(snapshot,sourceOwner?sourceOwnerId:timelineId,selectedFrames[i],engine,settings.size,settings.includeAnnotations,color.preserve?&color.color:nullptr);
-                image=ColorPipeline::quantize(image,color.bits);
+                const auto image = ColorPipeline::quantize(renderFrame(selectedFrames[i]), color.bits);
                 qint64 number = settings.frameNumbering == "zero_based" ? i
                                 : settings.frameNumbering == "custom"   ? settings.sequenceStart + i
                                                                         : i + 1;
                 if (settings.frameNumbering == "match_frame") {
-                    number = displayFrameNumber(snapshot, annotationOwner, selectedFrames[i]);
+                    number = displayFrameNumber(snapshot, owner, selectedFrames[i]);
                 }
                 const auto name = QString("%1_%2.%3")
                                       .arg(settings.sequenceBaseName)
@@ -531,18 +506,14 @@ QString exportProject(const Project &project, const ExportSettings &requested,
         throw std::runtime_error("Unsupported or nonlocal output container");
     const AVRational videoTimeBase{static_cast<int>(outputFps.den),
                                    static_cast<int>(outputFps.num)};
-    const AVRational ownerTimeBase{static_cast<int>(t->fps.den), static_cast<int>(t->fps.num)};
+    const AVRational ownerTimeBase{int(clock.fps.den), int(clock.fps.num)};
     const bool continuous = settings.frameStep == 1 && !settings.bookmarksOnly;
-    const bool variableSource = sourceOwner && sourceOwner->info.variableFrameRate;
-    const auto firstUs = variableSource ? sourceOwner->info.frameStartUs(settings.firstFrame)
-                                        : t->fps.frameToUs(settings.firstFrame);
-    const auto spanUs = variableSource
-                            ? sourceOwner->info.frameEndUs(settings.lastFrame) - firstUs
-                            : t->fps.frameToUs(settings.lastFrame - settings.firstFrame + 1);
+    const auto firstUs = clock.timeAt(settings.firstFrame);
+    const auto spanUs = clock.timeAt(settings.lastFrame + 1) - firstUs;
     qint64 totalSamples;
     if (continuous) {
         const auto inputFrames = settings.lastFrame - settings.firstFrame + 1;
-        count = variableSource
+        count = clock.vfr
                     ? av_rescale_q_rnd(spanUs, {1, 1000000}, videoTimeBase, AV_ROUND_UP)
                     : av_rescale_q_rnd(inputFrames, ownerTimeBase, videoTimeBase, AV_ROUND_UP);
         if (count <= 0 || count > 4000000)
@@ -554,13 +525,13 @@ QString exportProject(const Project &project, const ExportSettings &requested,
         // shortening the source interval or slicing its continuous audio into frame chunks.
         for (qint64 i = 0; i < count; ++i) {
             auto inputFrame =
-                variableSource
-                    ? sourceOwner->info.frameAtSamplingUs(firstUs + outputFps.frameToUs(i))
+                clock.vfr
+                    ? clock.vfr->frameAtSamplingUs(firstUs + outputFps.frameToUs(i))
                     : settings.firstFrame +
                           av_rescale_q_rnd(i, videoTimeBase, ownerTimeBase, AV_ROUND_DOWN);
             selectedFrames.append(std::clamp(inputFrame, settings.firstFrame, settings.lastFrame));
         }
-        totalSamples = variableSource ? av_rescale(spanUs, 48000, 1000000)
+        totalSamples = clock.vfr ? av_rescale(spanUs, 48000, 1000000)
                                       : av_rescale_q(inputFrames, ownerTimeBase, {1, 48000});
     } else
         totalSamples = av_rescale_q(count, videoTimeBase, {1, 48000});
@@ -684,10 +655,15 @@ QString exportProject(const Project &project, const ExportSettings &requested,
                          (!out.audio || audioIndex >= totalSamples ||
                           av_compare_ts(videoIndex, videoTimeBase, audioIndex, {1, 48000}) <= 0);
         if (nextVideo) {
-            const auto owner=sourceOwner?sourceOwnerId:timelineId;
-            const auto e=evaluateAssignment(snapshot,owner,selectedFrames[videoIndex]);
+            const auto frameIndex = selectedFrames[videoIndex];
             VideoFrame native;
-            if(color.preserve&&e)if(auto source=snapshot.source(e->sourceId))native=engine.nativeFrame(*source,e->sourceFrame);
+            if (color.preserve) {
+                const auto localFrame = sampleOwnerFrame(snapshot, owner, clock, frameIndex);
+                const auto e = evaluateAssignment(snapshot, owner, localFrame);
+                if (e)
+                    if (const auto *source = snapshot.source(e->sourceId))
+                        native = engine.nativeFrame(*source, e->sourceFrame);
+            }
             const bool exact=color.preserve&&native.native&&native.size()==settings.size&&
                 native.native->format==out.video->pix_fmt&&(!settings.includeAnnotations||!hasAnnotations(snapshot,owner));
             if(exact) {
@@ -696,9 +672,7 @@ QString exportProject(const Project &project, const ExportSettings &requested,
                 try{out.send(out.video,out.videoStream,frame);}catch(...){av_frame_free(&frame);throw;}
                 av_frame_free(&frame);
             }else {
-                auto image=settings.viewerComposition?
-                    FrameComposer::composeHighPrecision(snapshot,selectedFrames[videoIndex],engine,settings.size,settings.includeAnnotations):
-                    FrameComposer::timelineHighPrecision(snapshot,owner,selectedFrames[videoIndex],engine,settings.size,settings.includeAnnotations,color.preserve?&color.color:nullptr);
+                auto image = renderFrame(frameIndex);
                 check(av_frame_make_writable(out.videoFrame),"Prepare output video");
                 if(av_pix_fmt_desc_get(out.video->pix_fmt)->flags&AV_PIX_FMT_FLAG_RGB)packRgb(image,out.videoFrame,color.color);
                 else {
@@ -726,15 +700,10 @@ QString exportProject(const Project &project, const ExportSettings &requested,
                     if (continuous) {
                         const auto audioUs = firstUs + av_rescale(chunkStart, 1000000, 48000);
                         const auto audioDurationUs = av_rescale(n, 1000000, 48000);
-                        audioChunk =
-                            sourceOwner ? engine.sourceAudio(*sourceOwner,
-                                                             sourceAudioTime(*sourceOwner, audioUs),
-                                                             audioDurationUs)
-                                        : engine.timelineAudio(snapshot, timelineId, audioUs,
-                                                               audioDurationUs);
+                        audioChunk = engine.ownerAudio(snapshot, owner, audioUs, audioDurationUs);
                     } else
-                        audioChunk = selectedAudio(engine, snapshot, timelineId, selectedFrames,
-                                                   videoTimeBase, chunkStart, n, sourceOwner);
+                        audioChunk = selectedAudio(engine, snapshot, owner, selectedFrames,
+                                                   videoTimeBase, chunkStart, n, clock);
                     if (audioChunk.isEmpty())
                         audioChunk.resize(n * 2);
                 }

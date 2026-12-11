@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 MAX_SEQUENCE_FRAMES = 100000
+VIEWER_PANES = ("A", "B", "C", "D")
 
 
 @dataclass(frozen=True)

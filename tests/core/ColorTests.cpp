@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QSignalSpy>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include "core/Project.h"
@@ -165,6 +166,19 @@ class ColorTests : public QObject {
                 x);
         engine.clear();
     }
+    void sdrPlaybackPreservesAllEightBitCodes() {
+        for (auto format : {QImage::Format_RGB32, QImage::Format_RGBA8888}) {
+            QImage ramp(256, 1, format);
+            for (int i = 0; i < 256; ++i)
+                ramp.setPixelColor(i, 0, QColor(i, 255 - i, i, ramp.hasAlphaChannel() ? i : 255));
+            VideoFrame frame{{}, ramp, sdrColorInfo(8)};
+            for (const auto &transfer : {QString("bt709"), QString("iec61966-2-1"), QString("unknown")}) {
+                frame.color.transfer = transfer;
+                QCOMPARE(ColorPipeline::displaySdr8(frame, {}),
+                         ColorPipeline::quantize(ColorPipeline::displayRgba(frame), 8));
+            }
+        }
+    }
     void displayConversion_data() {
         QTest::addColumn<QString>("name");
         for (auto label : {"pq", "hlg"})
@@ -245,6 +259,29 @@ class ColorTests : public QObject {
                 values[i * 4 + n] = .75f;
         linear = ColorPipeline::convertEncoded(image, source, target, settings, false);
         QVERIFY(std::abs(reinterpret_cast<const float *>(linear.constBits())[0] - 2.03152) < .001);
+    }
+    void parallelDisplayConversionMatchesSerialRows() {
+        QImage pattern(1024, 2, QImage::Format_RGBA32FPx4);
+        for (int y = 0; y < pattern.height(); ++y)
+            for (int x = 0; x < pattern.width(); ++x)
+                pattern.setPixelColor(x, y, QColor(x % 256, (x + y * 53) % 256, 255 - x % 256, 200));
+        QImage full(pattern.width(), 1024, pattern.format());
+        for (int y = 0; y < full.height(); ++y)
+            std::memcpy(full.scanLine(y), pattern.constScanLine(y % 2), pattern.bytesPerLine());
+        for (const QString transfer : {"bt709", "arib-std-b67"}) {
+            auto source = sdrColorInfo(32);
+            source.transfer = transfer;
+            if (transfer == "arib-std-b67")
+                source.primaries = "bt2020";
+            const auto convert = [&](const QImage &image) {
+                return ColorPipeline::convertEncoded(image, source, sdrColorInfo(), {}, true);
+            };
+            const auto reference = convert(pattern), actual = convert(full);
+            QCOMPARE(actual.size(), full.size());
+            for (int y = 0; y < actual.height(); ++y)
+                QVERIFY(std::memcmp(actual.constScanLine(y), reference.constScanLine(y % 2),
+                                    reference.bytesPerLine()) == 0);
+        }
     }
     void limitedRgbAndImageProfiles() {
         auto f = av_frame_alloc();

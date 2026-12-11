@@ -164,7 +164,7 @@ if ($Package) {
     [pscustomobject]@{
         schemaVersion = 1
         application = 'OpenFrame'
-        version = '0.4.4'
+        version = '0.4.14'
         builtAtUtc = [datetime]::UtcNow.ToString('o')
         configuration = $Configuration
         architecture = 'windows-x64'

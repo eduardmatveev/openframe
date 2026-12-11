@@ -178,13 +178,13 @@ QIcon uiIcon(const QString &name, const QColor &color) {
         p.fillRect(front.intersected(back), shade);
         p.drawRect(back);
         p.drawRect(front);
-    } else if (name == "single" || name == "singleB") {
+    } else if (name == "single" || name == "singleB" || name == "singleC" || name == "singleD") {
         p.drawRect(QRectF(2.5, 2.5, 15, 15));
         QFont font("Segoe UI");
         font.setPixelSize(12);
         font.setWeight(QFont::DemiBold);
         p.setFont(font);
-        p.drawText(QRectF(2, 2, 16, 16), Qt::AlignCenter, name == "single" ? "A" : "B");
+        p.drawText(QRectF(2, 2, 16, 16), Qt::AlignCenter, name == "single" ? QStringLiteral("A") : name.right(1));
     } else if (name == "ab") {
         p.drawRect(QRectF(2, 3.5, 16, 13));
         p.setBrush(color);

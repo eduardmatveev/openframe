@@ -1056,7 +1056,8 @@ class CoreTests : public QObject {
         session.importImageSequence(paths, {20, 1});
         QTRY_VERIFY_WITH_TIMEOUT(!session.busy(), 10000);
         session.assignViewer(0, session.project().sources.first().id);
-        QCOMPARE(session.durationFrames(), qint64(4));
+        // Four 20 fps source frames span five ticks on the 24 fps timeline.
+        QCOMPARE(session.durationFrames(), qint64(5));
         session.mutateProject("Viewer", [](Project &p) {
             p.viewer.outputSize = {64, 64};
             p.viewer.showOverlay = false;
@@ -1064,7 +1065,7 @@ class CoreTests : public QObject {
         session.setLoopDelay(250, true);
         session.play();
         QTRY_VERIFY_WITH_TIMEOUT(session.loopDelayActive(), 1000);
-        QCOMPARE(session.currentFrame(), qint64(3));
+        QCOMPARE(session.currentFrame(), qint64(4));
         QTRY_COMPARE(session.displayImage().pixelColor(32, 32),
                      session.project().viewer.background);
         session.pause();
@@ -1101,8 +1102,17 @@ class CoreTests : public QObject {
     }
     void displayNumbering() {
         auto p = emptyProject();
+        p.timelines[0].timecodeOffset = 1; // Stored by projects using the old default.
+        QCOMPARE(displayFrameNumber(p, {}, 0), qint64(0));
+        QCOMPARE(frameFromDisplay(p, {}, 0), qint64(0));
+        MediaSource source;
+        source.id = newId();
+        source.timecodeOffset = 1;
+        p.sources.append(source);
+        p.viewer.assignments = {source.id};
+        QCOMPARE(displayFrameNumber(p, {}, 12), qint64(12));
+        p.sources[0].timecodeOffsetEnabled = true;
         QCOMPARE(displayFrameNumber(p, {}, 0), qint64(1));
-        QCOMPARE(frameFromDisplay(p, {}, 1), qint64(0));
         p.timelines[0].timecodeOffset = 1001;
         p.timelines[0].timecodeOffsetEnabled = true;
         QCOMPARE(displayFrameNumber(p, p.activeTimelineId, 12), qint64(1013));
@@ -1990,6 +2000,20 @@ class CoreTests : public QObject {
         pinnedExport.lastFrame = 0;
         const auto pinnedImage = exportProject(p, pinnedExport, {}, {});
         QCOMPARE(QImage(pinnedImage).pixelColor(200, 60), colors[1]);
+        for (int pane : {2, 3}) {
+            p.viewer.mode = pane == 2 ? ViewerMode::SingleC : ViewerMode::SingleD;
+            QCOMPARE(primaryViewerPane(p.viewer), pane);
+            QCOMPARE(viewerPaneAt(p.viewer, {.25, .75}), pane);
+            QCOMPARE(render().pixelColor(200, 60), colors[pane]);
+            QVERIFY2(projectFromJson(projectToJson(p), reopened, &loadError), qPrintable(loadError));
+            QCOMPARE(reopened.viewer.mode, p.viewer.mode);
+            QCOMPARE(reopened.viewer.assignments[pane], p.viewer.assignments[pane]);
+            p.viewer.mode = ViewerMode::AB;
+            p.viewer.activePane = pane;
+            QCOMPARE(primaryViewerPane(p.viewer), 0);
+            QCOMPARE(activeViewerPane(p.viewer), pane);
+            QCOMPARE(render().pixelColor(200, 60), colors[pane]);
+        }
         p.viewer.mode = ViewerMode::AB;
         p.viewer.activePane = 0;
         QCOMPARE(render().pixelColor(200, 60), colors[0]);

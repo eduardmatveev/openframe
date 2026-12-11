@@ -69,6 +69,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
 #include <shlobj.h>
@@ -100,6 +101,9 @@ QWidget *row(QWidget *parent, const QList<QWidget *> &widgets) {
     for (auto item : widgets)
         l->addWidget(item);
     return w;
+}
+void addFrameRate(QComboBox *combo, Rational rate) {
+    combo->addItem(QString::number(rate.value(), 'g', 5) + " fps", QVariant::fromValue(rate));
 }
 QString durationString(qint64 frames, double fps) {
     double secs = frames / std::max(.001, fps);
@@ -146,6 +150,7 @@ MainWindow::MainWindow(ReviewSession *session, ApiServer *server, QWidget *paren
     m_frameLabel = new QLabel("0", this);
     m_frameLabel->setObjectName("statusCurrentFrame");
     m_durationLabel = new QLabel(this);
+    m_durationLabel->setObjectName("statusDuration");
     m_zoomLabel = new QLabel("100%", this);
     m_networkLabel = new QLabel(this);
     statusBar()->addWidget(m_frameLabel);
@@ -207,7 +212,8 @@ MainWindow::MainWindow(ReviewSession *session, ApiServer *server, QWidget *paren
             });
     connect(m_viewer, &ViewerWidget::annotationContextChanged, this,
             &MainWindow::refreshUndoActions);
-    connect(m_viewer, &ViewerWidget::filesDropped, this, &MainWindow::importMediaPaths);
+    connect(m_viewer, &ViewerWidget::filesDropped, this,
+            [this](const QStringList &paths) { importMediaPaths(paths, true); });
     connect(m_viewer, &ViewerWidget::transformChanged, this, [this] {
         auto &v = m_session->project().viewer;
         m_zoomLabel->setText(v.panZoom.enabled ? QString::number(v.panZoom.zoom * 100, 'f', 0) + "%"
@@ -259,6 +265,11 @@ MainWindow::MainWindow(ReviewSession *session, ApiServer *server, QWidget *paren
     m_rangeTimeline->hide();
     m_defaultLayout = saveState();
     QSettings settings;
+    // Earlier preferences saved 1 even when the default had never been changed.
+    if (settings.contains("project/displayOffset") && !settings.contains("project/firstDisplayedFrame")) {
+        const auto old = settings.value("project/displayOffset").toLongLong();
+        settings.setValue("project/firstDisplayedFrame", old == 1 ? 0 : old);
+    }
     restoreGeometry(settings.value("window/geometry").toByteArray());
     restoreState(settings.value("window/state").toByteArray());
     applyPreferences();
@@ -657,6 +668,8 @@ void MainWindow::createMenus() {
     };
     for (auto item : {ModeItem{"single", "Single A", ViewerMode::Single},
                       {"singleB", "Single B", ViewerMode::SingleB},
+                      {"singleC", "Single C", ViewerMode::SingleC},
+                      {"singleD", "Single D", ViewerMode::SingleD},
                       {"ab", "Active", ViewerMode::AB},
                       {"wipe", "Wipe", ViewerMode::Wipe},
                       {"blend", "Transparency", ViewerMode::Blend},
@@ -1035,9 +1048,9 @@ void MainWindow::createDocks() {
         auto id = item->data(0, IdRole).toString(), kind = item->data(0, KindRole).toString();
         if (kind == "timeline") {
             m_session->setActiveTimeline(id);
-            m_session->assignViewer(0, id);
+            m_session->assignViewer(0, id, true);
         } else if (kind == "source")
-            m_session->assignViewer(0, id);
+            m_session->assignViewer(0, id, true);
     });
     connect(filter, &QLineEdit::textChanged, this, [this](const QString &text) {
         QTreeWidgetItemIterator it(m_projectTree);
@@ -1049,12 +1062,12 @@ void MainWindow::createDocks() {
             ++it;
         }
     });
-    tree->filesDropped = [this](QStringList paths) { importMediaPaths(paths); };
+    tree->filesDropped = [this](const QStringList &paths) { importMediaPaths(paths, true); };
     tree->itemsDropped = [this](QString kind, QString target, QStringList ids) {
         if (kind == "timeline") {
             for (const auto &id : ids)
                 if (m_session->project().source(id))
-                    m_session->appendSource(id, target);
+                    m_session->appendSource(id, target, true);
         } else if (kind == "folder" || kind == "sources" || kind == "timelines") {
             m_session->mutateProject("Move sources to folder", [=](Project &p) {
                 for (auto &s : p.sources)
@@ -1118,12 +1131,13 @@ void MainWindow::createDocks() {
     auto timelinePane = new QWidget(tabs);
     auto tl = new QVBoxLayout(timelinePane);
     tl->setContentsMargins(4, 4, 4, 4);
-    m_clipTable = new QTableWidget(0, 3, timelinePane);
+    m_clipTable = new QTableWidget(0, 4, timelinePane);
     m_clipTable->setObjectName("clipTable");
-    m_clipTable->setHorizontalHeaderLabels({"Source", "In", "Out"});
+    m_clipTable->setHorizontalHeaderLabels({"Source", "In", "Out", "Viewer"});
     m_clipTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_clipTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     m_clipTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_clipTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     m_clipTable->verticalHeader()->hide();
     m_clipTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_clipTable->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -1234,13 +1248,12 @@ void MainWindow::createToolbars() {
         m_viewerBar->addWidget(m_viewerSelectors[i]);
         connect(m_viewerSelectors[i], qOverload<int>(&QComboBox::activated), this,
                 [this, i](int index) {
-                    m_session->assignViewer(i, m_viewerSelectors[i]->itemData(index).toString());
-                    changeViewer([i](ViewerSettings &v) { v.activePane = i; });
+                    m_session->assignViewer(i, m_viewerSelectors[i]->itemData(index).toString(), true);
                 });
     }
     m_viewerBar->addSeparator();
-    for (auto key : {"single", "singleB", "ab", "wipe", "blend", "split", "splitVertical",
-                     "grid", "swapViewers"})
+    for (auto key : {"single", "singleB", "singleC", "singleD", "ab", "wipe", "blend", "split",
+                     "splitVertical", "grid", "swapViewers"})
         m_viewerBar->addAction(m_actions[key]);
     m_mix = new QSlider(Qt::Horizontal, m_viewerBar);
     m_mix->setObjectName("comparisonMix");
@@ -1300,8 +1313,29 @@ void MainWindow::createToolbars() {
         m_session->seek(m_rangeTransport ? m_session->project().rangeIn : 0);
     }));
     m_playbackBar->addAction(m_actions["stepBack"]);
-    m_playbackBar->addAction(m_actions["backward"]);
-    m_playbackBar->addAction(m_actions["play"]);
+    auto addPlayButton = [this](bool reverse) {
+        auto play = m_actions[reverse ? "backward" : "forward"];
+        auto currentAction = [this, play, reverse] {
+            return m_session->playing() && (m_session->playbackRate() < 0) == reverse
+                       ? m_actions["pause"] : play;
+        };
+        auto button = m_playbackBar->addAction(play->text(), this, [this, currentAction, reverse] {
+            if (!reverse && (QApplication::keyboardModifiers() & Qt::ControlModifier))
+                m_actions["playBookmarks"]->trigger();
+            else
+                currentAction()->trigger();
+        });
+        auto refresh = [button, currentAction] {
+            auto action = currentAction();
+            button->setIcon(action->icon());
+            button->setText(action->text());
+        };
+        connect(m_session, &ReviewSession::playbackChanged, button, refresh);
+        connect(m_session, &ReviewSession::transportSettingsChanged, button, refresh);
+        refresh();
+    };
+    addPlayButton(true);
+    addPlayButton(false);
     m_playbackBar->addAction(m_actions["stepForward"]);
     m_playbackBar->addAction(action("transportEnd", "Seek End", "end", {}, [this] {
         m_session->seek(m_rangeTransport && m_session->project().rangeOut >= 0
@@ -1323,6 +1357,34 @@ void MainWindow::createToolbars() {
     m_rangeOut->setToolTip("Playback range end");
     m_playbackBar->addWidget(m_rangeOut);
     m_playbackBar->addSeparator();
+    m_timelineFps = new QComboBox(m_playbackBar);
+    m_timelineFps->setObjectName("timelineFps");
+    m_timelineFps->setAccessibleName("Timeline frame rate");
+    m_timelineFps->setToolTip("Timeline frame rate and default video export FPS");
+    static constexpr Rational presets[] = {
+        {6, 1}, {8, 1}, {10, 1}, {12, 1}, {15, 1}, {16, 1}, {20, 1}, {24000, 1001},
+        {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {48000, 1001}, {48, 1}, {50, 1},
+        {60000, 1001}, {60, 1}, {72, 1}, {90, 1}, {100, 1}, {120000, 1001}, {120, 1}, {240, 1}};
+    for (auto rate : presets)
+        addFrameRate(m_timelineFps, rate);
+    m_playbackBar->addWidget(m_timelineFps);
+    connect(m_timelineFps, &QComboBox::activated, this, [this](int index) {
+        const auto rate = m_timelineFps->itemData(index).value<Rational>();
+        const auto &project = m_session->project();
+        const auto *timeline = viewerTimeline(project);
+        if (rate.value() == project.fps.value() &&
+            (!timeline || rate.value() == timeline->fps.value()))
+            return;
+        const auto id = timeline ? timeline->id : QString{};
+        m_session->mutateProject("Change timeline frame rate", [id, rate](Project &p) {
+            p.fps = rate;
+            for (auto &t : p.timelines)
+                if (t.id == id) {
+                    t.fps = rate;
+                    break;
+                }
+        });
+    });
     m_speed = new QComboBox(m_playbackBar);
     m_speed->setObjectName("playbackSpeed");
     m_speed->addItems({"0.0625×", "0.125×", "0.25×", "0.5×", "1×", "1.5×", "2×", "4×"});
@@ -1633,6 +1695,15 @@ void MainWindow::refreshProject() {
     m_rangeOut->setValue(
         displayBounded((p.rangeOut < 0 ? m_session->durationFrames() - 1 : p.rangeOut) + offset));
     m_frameSpin->setValue(displayBounded(m_session->currentFrame() + offset));
+    const auto timelineRate = viewerFrameClock(p).fps;
+    const auto divisor = std::gcd(timelineRate.num, timelineRate.den);
+    const Rational normalized{timelineRate.num / divisor, timelineRate.den / divisor};
+    int rateIndex = m_timelineFps->findData(QVariant::fromValue(normalized));
+    if (rateIndex < 0) {
+        rateIndex = m_timelineFps->count();
+        addFrameRate(m_timelineFps, normalized);
+    }
+    m_timelineFps->setCurrentIndex(rateIndex);
     m_loop->setCurrentIndex(int(p.loopMode));
     for (int i = 0; i < 3; ++i)
         m_actions["loop" + QString::number(i)]->setChecked(int(p.loopMode) == i);
@@ -1652,11 +1723,6 @@ void MainWindow::refreshProject() {
     if (p.viewer.overlay.type != OverlayType::Off)
         m_lastOverlayType = p.viewer.overlay.type;
     m_actions["togglePan"]->setChecked(p.viewer.panZoom.enabled);
-    m_durationLabel->setText(
-        QString("%1 frames  |  %2 fps  |  %3")
-            .arg(m_session->durationFrames())
-            .arg(p.activeTimeline() ? p.activeTimeline()->fps.value() : p.fps.value(), 0, 'g', 5)
-            .arg(durationString(m_session->durationFrames(), p.fps.value())));
     m_zoomLabel->setText(p.viewer.panZoom.enabled
                              ? QString::number(p.viewer.panZoom.zoom * 100, 'f', 0) + "%"
                              : "Pan/zoom off");
@@ -1679,7 +1745,6 @@ void MainWindow::refreshViewerSelectors() {
             combo->addItem(uiIcon("media"), s.name, s.id);
         int index = combo->findData(p.viewer.assignments.value(i));
         combo->setCurrentIndex(std::max(0, index));
-        combo->setEnabled(i < 2 || p.viewer.mode == ViewerMode::Grid);
     }
 }
 void MainWindow::refreshFrame(qint64 frame) {
@@ -1697,7 +1762,7 @@ void MainWindow::refreshFrame(qint64 frame) {
         for (int row = 0; row < m_clipTable->rowCount(); ++row) {
             bool active = m_highlightCurrentClip &&
                           m_clipTable->item(row, 0)->data(IdRole).toString() == eval->clipId;
-            for (int col = 0; col < 3; ++col)
+            for (int col = 0; col < m_clipTable->columnCount(); ++col)
                 m_clipTable->item(row, col)->setBackground(active ? QColor("#3a505e")
                                                                   : QColor("#25272a"));
         }
@@ -1763,6 +1828,8 @@ void MainWindow::refreshClips() {
                 r, 2,
                 new QTableWidgetItem(QString::number(
                     c.outFrame < 0 ? (source ? source->info.frameCount() - 1 : 0) : c.outFrame)));
+            const auto panes = assignedViewerNames(p.viewer, c.sourceId, tl->id);
+            m_clipTable->setItem(r, 3, new QTableWidgetItem(panes.isEmpty() ? QStringLiteral("—") : panes));
         }
     if (selected >= 0 && selected < m_clipTable->rowCount())
         m_clipTable->selectRow(selected);
@@ -1827,20 +1894,16 @@ void MainWindow::refreshTransportState() {
     m_actions["mute"]->setChecked(!m_session->audioEnabled());
     m_actions["audioScrub"]->setChecked(m_session->audioScrubEnabled());
     m_actions["audioTimeStretching"]->setChecked(m_session->audioTimeStretchingEnabled());
-    const auto &p = m_session->project();
-    auto owner = m_session->activeOwnerId();
-    double fps = p.fps.value();
-    if (auto source = p.source(owner))
-        fps = source->info.fps.value();
-    else if (auto timeline = p.timeline(owner))
-        fps = timeline->fps.value();
+    const auto clock = viewerFrameClock(m_session->project());
+    const auto count = m_session->durationFrames();
     m_durationLabel->setText(
         QString("%1 frames  |  %2  |  %3")
-            .arg(m_session->durationFrames())
-            .arg(m_session->bookmarkPlayback() ? "Stepped" : QString::number(fps, 'g', 6) + " fps")
-            .arg(durationString(m_session->durationFrames(), fps)));
+            .arg(count)
+            .arg(m_session->bookmarkPlayback() ? "Stepped"
+                                               : QString::number(clock.fps.value(), 'g', 6) + " fps")
+            .arg(durationString(clock.timeAt(count), 1000000.0)));
 }
-void MainWindow::importMediaPaths(const QStringList &paths) {
+void MainWindow::importMediaPaths(const QStringList &paths, bool assignFirstFreePane) {
     if (paths.isEmpty())
         return;
     if (QSettings().value("general/newPlayers", false).toBool()) {
@@ -1851,10 +1914,14 @@ void MainWindow::importMediaPaths(const QStringList &paths) {
                 showError(error);
                 continue;
             }
-            QProcess::startDetached(QCoreApplication::applicationFilePath(), {safe});
+            QStringList arguments;
+            if (assignFirstFreePane)
+                arguments << "--assign-free-viewer";
+            arguments << safe;
+            QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments);
         }
     } else
-        m_session->importMedia(paths);
+        m_session->importMedia(paths, {.assignFirstFreePane = assignFirstFreePane});
 }
 void MainWindow::importFiles() {
     auto files = LocalFileDialog::getOpenFileNames(
@@ -2052,7 +2119,7 @@ void MainWindow::assignSelected(int pane) {
     if (id.isEmpty())
         id = selectedTimelineId();
     if (!id.isEmpty())
-        m_session->assignViewer(pane, id);
+        m_session->assignViewer(pane, id, true);
 }
 void MainWindow::projectContextMenu(QPoint pos) {
     QMenu menu(this);
@@ -2297,7 +2364,7 @@ void MainWindow::editSelectedProperties() {
     const double originalAudioOffsetValue = audioOffset->value();
     auto panZoom = id == m_session->activeOwnerId() ? project.viewer.panZoom
                                                     : project.panZoomByOwner.value(id);
-    auto panEnabled = new QCheckBox("Enable pan / zoom when this is Viewer A", &dialog);
+    auto panEnabled = new QCheckBox("Enable pan / zoom for this source or timeline", &dialog);
     panEnabled->setObjectName("ownerPanZoomEnabled");
     panEnabled->setChecked(panZoom.enabled);
     auto zoom = new QDoubleSpinBox(&dialog), panX = new QDoubleSpinBox(&dialog),
@@ -2325,7 +2392,7 @@ void MainWindow::editSelectedProperties() {
     offset->setRange(-1000000000, 1000000000);
     offset->setValue(offsetEnabled->isChecked()
                          ? int(source ? source->timecodeOffset : timeline->timecodeOffset)
-                         : 1);
+                         : 0);
     offset->setEnabled(offsetEnabled->isChecked());
     form->addRow(offsetEnabled);
     form->addRow("Displayed number for first frame", offset);
@@ -2776,21 +2843,14 @@ void MainWindow::exportDialog() {
     width->setValue(preferences.value("export/width", 1920).toInt());
     height->setValue(preferences.value("export/height", 1080).toInt());
     fields->addRow("Resolution", row(options, {width, new QLabel("×", options), height}));
-    Rational ownerRate = m_session->project().fps;
-    const auto owner = m_session->activeOwnerId();
-    if (auto source = m_session->project().source(owner))
-        ownerRate = source->info.fps;
-    else if (auto timeline = m_session->project().timeline(owner))
-        ownerRate = timeline->fps;
-    if (!ownerRate.valid())
-        ownerRate = {24, 1};
+    const auto timelineRate = viewerFrameClock(m_session->project()).fps;
     auto fpsNum = new QSpinBox(options), fpsDen = new QSpinBox(options);
     fpsNum->setObjectName("exportFpsNumerator");
     fpsDen->setObjectName("exportFpsDenominator");
     fpsNum->setRange(1, 1000000);
     fpsDen->setRange(1, 1000000);
-    fpsNum->setValue(int(ownerRate.num));
-    fpsDen->setValue(int(ownerRate.den));
+    fpsNum->setValue(int(timelineRate.num));
+    fpsDen->setValue(int(timelineRate.den));
     fpsNum->setToolTip("Video only. All frames preserve source timing; stepped captures play "
                        "selected frames consecutively at this constant rate.");
     fpsDen->setToolTip(fpsNum->toolTip());
@@ -2955,10 +3015,8 @@ void MainWindow::exportDialog() {
                         ? m_session->durationFrames() - 1
                         : (m_session->project().rangeOut < 0 ? m_session->durationFrames() - 1
                                                              : m_session->project().rangeOut);
-        qint64 sourceDurationUs = ownerRate.frameToUs(last - first + 1);
-        if (auto source = m_session->project().source(owner);
-            source && first >= 0 && last >= first && last < source->info.frameCount())
-            sourceDurationUs = source->info.frameEndUs(last) - source->info.frameStartUs(first);
+        const auto summaryClock = viewerFrameClock(m_session->project());
+        const auto sourceDurationUs = summaryClock.timeAt(last + 1) - summaryClock.timeAt(first);
         summary->setText(
             QString("Source frames %1–%2 · %3 frames · %4\n%5")
                 .arg(displayFrameNumber(m_session->project(), m_session->activeOwnerId(), first))
@@ -3303,7 +3361,7 @@ void MainWindow::preferencesDialog() {
     });
     addInt(pf, "Sequence FPS numerator", "project/sequenceFpsNum", 24, 1, 1000000);
     addInt(pf, "Sequence FPS denominator", "project/sequenceFpsDen", 1, 1, 1000000);
-    addInt(pf, "Default first displayed frame", "project/displayOffset", 1, -1000000000,
+    addInt(pf, "Default first displayed frame", "project/firstDisplayedFrame", 0, -1000000000,
            1000000000);
     addCheck(pf, "Add a default timeline to new projects", "project/addDefaultTimeline", true);
     addCheck(pf, "Activate the default timeline in new projects", "project/activateDefaultTimeline",
@@ -3644,12 +3702,6 @@ void MainWindow::mayaDialog() {
     auto sessions = new QComboBox(&dialog);
     auto form = new QFormLayout;
     form->addRow("Maya session", sessions);
-    auto direction = new QComboBox(&dialog);
-    direction->addItem("Off", "off");
-    direction->addItem("Maya → OpenFrame", "maya_to_openframe");
-    direction->addItem("OpenFrame → Maya", "openframe_to_maya");
-    direction->addItem("Both directions", "bidirectional");
-    form->addRow("Sync direction", direction);
     auto offset = new QDoubleSpinBox(&dialog);
     offset->setRange(-1000000, 1000000);
     offset->setDecimals(3);
@@ -3678,8 +3730,8 @@ void MainWindow::mayaDialog() {
     instructions->setHtml(
         "<p><b>Connect from Maya</b></p><p>Install the bundled <code>maya/openframe_maya</code> "
         "package on Maya's Python path and run:</p><pre>import "
-        "openframe_maya\nopenframe_maya.show()</pre><p>Use the adapter's Connect button and its "
-        "sync/playblast controls. Select a connected session above to update synchronization "
+        "openframe_maya\nopenframe_maya.show()</pre><p>Click Connect in Maya. Scrub either timeline to update "
+        "the frame in both applications. Select a connected session above to update synchronization "
         "settings.</p><p>The transport is authenticated and limited to <code>127.0.0.1</code>. No "
         "arbitrary Python or MEL commands are accepted by this app.</p>");
     layout->addWidget(instructions, 1);
@@ -3694,8 +3746,6 @@ void MainWindow::mayaDialog() {
             auto config = value.toObject();
             if (config.value("sessionId").toString() != selected)
                 continue;
-            direction->setCurrentIndex(
-                std::max(0, direction->findData(config.value("direction").toString())));
             offset->setValue(config.value("offset").toDouble());
             multiplier->setValue(config.value("multiplier").toDouble(1));
             fromRange->setChecked(config.value("fromRangeStart").toBool());
@@ -3731,8 +3781,7 @@ void MainWindow::mayaDialog() {
     connect(apply, &QPushButton::clicked, &dialog, [&] {
         if (!m_server || sessions->currentIndex() < 0)
             return;
-        QJsonObject config{{"direction", direction->currentData().toString()},
-                           {"offset", offset->value()},
+        QJsonObject config{{"offset", offset->value()},
                            {"multiplier", multiplier->value()},
                            {"fromRangeStart", fromRange->isChecked()},
                            {"timeoutSeconds", timeout->value()}};
@@ -3765,7 +3814,7 @@ void MainWindow::documentationDialog() {
         "horizontally in the viewer to scrub. Drag the gold handles on the time control to adjust "
         "the playback range. <b>I/O</b> set the range at the current "
         "frame.</p><h3>Viewer</h3><p><b>Ctrl+wheel</b> zooms. <b>Ctrl+middle drag</b> pans. "
-        "Double-click fits the viewer. In Video → Layout, Single A and Single B show a fixed "
+        "Double-click fits the viewer. In Video → Layout, Single A–D show a fixed "
         "slot. Active follows the selected slot. Horizontal places A and B side by side, and "
         "Vertical stacks A above B. Use the slider in Transparency to blend the two images, "
         "or in Wipe to move the divider. You can also <b>drag the divider</b> directly. "
@@ -3849,7 +3898,7 @@ void MainWindow::applyPreferences() {
     m_session->setProjectUndoEnabled(s.value("project/undo", true).toBool());
     m_session->setProjectDefaults({s.value("project/sequenceFpsNum", 24).toLongLong(),
                                    s.value("project/sequenceFpsDen", 1).toLongLong()},
-                                  s.value("project/displayOffset", 1).toLongLong(),
+                                  s.value("project/firstDisplayedFrame", 0).toLongLong(),
                                   s.value("project/addDefaultTimeline", true).toBool(),
                                   s.value("project/activateDefaultTimeline", true).toBool(),
                                   s.value("project/sourceRoot").toString());
@@ -3999,7 +4048,7 @@ void MainWindow::dropEvent(QDropEvent *e) {
         if (url.isLocalFile())
             paths << url.toLocalFile();
     if (!paths.isEmpty())
-        importMediaPaths(paths);
+        importMediaPaths(paths, true);
     e->acceptProposedAction();
 }
 void MainWindow::renderSyntheticPreview(const QImage &image) {

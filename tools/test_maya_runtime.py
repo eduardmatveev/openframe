@@ -65,7 +65,7 @@ def run(endpoint, media, report_path, *, playblast=False, maya_module_path=None,
         cmds.currentTime(1)
         mapping = SyncMapping(offset=10, multiplier=2)
         adapter = Adapter(endpoint_path=endpoint, poll_interval=0.04)
-        adapter.start(direction="bidirectional", mapping=mapping)
+        adapter.start(mapping=mapping)
         until(lambda: adapter.state["connected"])
         cmds.currentTime(11)
         until(lambda: client.call("status")["frame"] == 32)
@@ -89,7 +89,7 @@ def run(endpoint, media, report_path, *, playblast=False, maya_module_path=None,
         check("openframe_range_mapping", [cmds.playbackOptions(query=True, minTime=True), cmds.playbackOptions(query=True, maxTime=True)], [10.0, 30.0])
         adapter.stop()
         check("adapter_stop", adapter.state["running"], False)
-        adapter.start(direction="bidirectional", mapping=mapping)
+        adapter.start(mapping=mapping)
         until(lambda: adapter.state["connected"])
         cmds.currentTime(17)
         until(lambda: client.call("status")["frame"] == 44)
@@ -98,20 +98,51 @@ def run(endpoint, media, report_path, *, playblast=False, maya_module_path=None,
             if cmds.about(batch=True):
                 raise RuntimeError("Playblast validation requires the separate GUI Maya")
             import openframe_maya
+            adapter.stop()
             window = openframe_maya.show()
             pump()
-            check("maya_adapter_window_visible", cmds.window(window.window, query=True, visible=True), True)
-            import maya.OpenMayaUI as omui
-            try:
-                from shiboken6 import wrapInstance
-                from PySide6.QtWidgets import QWidget
-            except ImportError:
-                from shiboken2 import wrapInstance
-                from PySide2.QtWidgets import QWidget
-            widget = wrapInstance(int(omui.MQtUtil.findWindow(window.window)), QWidget)
-            check("maya_adapter_window_capture", widget.grab().save(str(report_path.parent / "maya-adapter-window.png")), True)
-            cmds.deleteUI(window.window, window=True)
-            adapter.configure(direction="off")
+            check("maya_adapter_panel_visible", cmds.workspaceControl(window.window, query=True, visible=True), True)
+            check("initially_docked", cmds.workspaceControl(window.window, query=True, floating=True), False)
+            check("repeat_open_reuses_panel", openframe_maya.show() is window, True)
+            labels = [widget.text() for widget in window.body.findChildren(window.widgets.QLabel)]
+            buttons = [widget.text() for widget in window.body.findChildren(window.widgets.QPushButton)]
+            check("layout_controls_removed", set(labels + buttons).isdisjoint(
+                {"Viewer layout", "Single A", "Single B", "Single C", "Single D",
+                 "Active", "Grid", "Horizontal", "Vertical", "Swap A/B"}), True)
+            check("maya_adapter_panel_capture", window.body.grab().save(str(report_path.parent / "maya-adapter-window.png")), True)
+            check("direction_selector_removed", "direction" in window.controls, False)
+            choices = window.controls["viewer"]
+            check("playblast_viewer_choices", [choices.itemData(i) for i in range(choices.count())],
+                  ["A", "B", "C", "D", "None"])
+            index = window.endpoint.findData(str(Path(endpoint).resolve()))
+            check("test_endpoint_available", index >= 0, True)
+            window.endpoint.setCurrentIndex(index)
+            window.connect_button.click()
+            until(lambda: window.adapter and window.adapter.state["connected"])
+            cmds.workspaceControl(window.window, edit=True, floating=True)
+            until(lambda: cmds.workspaceControl(window.window, query=True, floating=True))
+            cmds.currentTime(0)
+            until(lambda: client.call("status")["frame"] == 0)
+            check("maya_zero_while_floating", client.call("status")["frame"], 0)
+            cmds.workspaceControl(window.window, edit=True, dockToMainWindow=("right", True))
+            until(lambda: not cmds.workspaceControl(window.window, query=True, floating=True))
+            cmds.currentTime(13)
+            until(lambda: client.call("status")["frame"] == 13)
+            check("connect_maya_to_player", client.call("status")["frame"], 13)
+            client.call("seek", frame=19, audio=False)
+            until(lambda: cmds.currentTime(query=True) == 19)
+            check("connect_player_to_maya", cmds.currentTime(query=True), 19)
+            client.call("seek", frame=0, audio=False)
+            until(lambda: cmds.currentTime(query=True) == 0)
+            check("player_zero_while_docked", cmds.currentTime(query=True), 0.0)
+            cmds.workspaceControl(window.window, edit=True, close=True)
+            until(lambda: window._closed and not cmds.workspaceControl(window.window, exists=True))
+            reopened = openframe_maya.show()
+            pump()
+            check("dock_reopens", reopened is not window and not reopened._closed, True)
+            cmds.deleteUI(reopened.window)
+            adapter.start("off", mapping)
+            until(lambda: adapter.state["connected"])
             cmds.playbackOptions(minTime=1, maxTime=24)
             cube = cmds.polyCube(name="OpenFrameSyntheticCube")[0]
             cmds.setKeyframe(cube, attribute="translateX", time=1, value=-2)
@@ -119,6 +150,7 @@ def run(endpoint, media, report_path, *, playblast=False, maya_module_path=None,
             cmds.select(cube)
             cmds.viewFit("persp", all=True)
             cmds.currentTime(17)
+            client.call("viewer.set", mode="single")
             callback_result = []
             clip_path = report_path.parent / ("maya-playblast-{}.avi".format(time.time_ns()))
             adapter.playblast(str(clip_path), viewer="B", width=320, height=180,
@@ -133,6 +165,20 @@ def run(endpoint, media, report_path, *, playblast=False, maya_module_path=None,
             check("playblast_imported_frames", imported_source["frame_count"], 24)
             check("playblast_moves_to_first_captured_frame", cmds.currentTime(query=True), 1.0)
             report["playblastPath"] = str(clip_path)
+            check("playblast_exact_file", Path(imported_source["path"]).resolve() == clip_path.resolve(), True)
+            check("playblast_B_visible", client.call("viewer.settings")["mode"], "single_b")
+            client.call("viewer.set", mode="grid")
+            other_path = report_path.parent / ("maya-viewer-d-{}.avi".format(time.time_ns()))
+            other_result = []
+            adapter.playblast(str(other_path), viewer="D", width=128, height=72,
+                              callback=lambda source, error: other_result.append((source, error)))
+            until(lambda: bool(other_result), seconds=120)
+            if other_result[0][1]:
+                raise RuntimeError(str(other_result[0][1]))
+            check("grid_D_exact_file", Path(client.call("viewer.get", pane=3)["path"]).resolve() ==
+                  other_path.resolve(), True)
+            check("grid_B_keeps_first_file", client.call("viewer.get", pane=1)["id"], imported_source["id"])
+            check("grid_kept", client.call("viewer.settings")["mode"], "grid")
             if extended_capture:
                 try:
                     from PySide2.QtGui import QImage
